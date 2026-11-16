@@ -14,15 +14,18 @@ Claude (web / phone / desktop / Code)
 │     create_upload_link          ──► signed single-use /upload URL
 │     list_images                 ──► R2 list + customMetadata
 │     text_to_speech              ──► Gemini  /v1beta/interactions
+│     transcribe_audio            ──► Gemini  Files API + /v1beta/interactions
+│       / analyze_media           ──► OpenAI  /v1/audio/transcriptions (transcribe only)
 │  GET /img/<id>.<ext>            ──► R2 object                          │
 │  GET /audio/<id>.wav            ──► R2 object (byte ranges)            │
-│  PUT /upload/<link>             ──► R2 object                          │
+│  PUT /upload/<link>             ──► R2 object (img/ or media/)         │
 │  cron (daily)                   ──► purge objects older than RETENTION_DAYS
 └───────────────────────────────────────────────────────────────────────┘
    │
    ▼
  R2 bucket  img/<id>.<ext>  (customMetadata: tool, model, prompt | description, created)
             audio/<id>.wav  (customMetadata: tool, model, voice, text, created)
+            media/<id>      uploaded audio/video, no extension, never served (customMetadata: tool, description, created)
             usage/<YYYY-MM-DD>  (daily counter)
 ```
 
@@ -93,10 +96,46 @@ sig = base64url( HMAC-SHA256( MCP_TOKEN, "upload.<id>.<expires>.<d>" ) )
 ```
 
 Properties: the server keeps no state for it; the signature proves the server issued it and covers the
-description; `expires` (10 min) bounds it; the link is spent once `img/<id>.*` exists (409 afterwards);
-rotating `MCP_TOKEN` cancels all open links; the sandbox never sees `MCP_TOKEN`. The endpoint accepts a raw
-`PUT` body or a multipart `POST`, sniffs the bytes (PNG/JPEG/WebP only), and enforces the 20 MB limit while
-reading.
+description; `expires` (10 min) bounds it; the link is spent once `img/<id>.*` or `media/<id>` exists (409
+afterwards); rotating `MCP_TOKEN` cancels all open links; the sandbox never sees `MCP_TOKEN`. The endpoint accepts a
+raw `PUT` body or a multipart `POST` and sniffs the bytes.
+
+- Up to 20 MB (or without a `content-length`): the body is read into memory with the limit enforced while reading.
+  PNG/JPEG/WebP go to `img/<id>.<ext>`; audio/video recognised by `sniffMedia` go to `media/<id>`.
+- Over 20 MB with a `content-length` (up to 100 MB, Cloudflare's request limit on Free/Pro): the body is piped
+  through a `FixedLengthStream` straight into `media/<id>`, so the Worker never holds or touches the bytes. The
+  first 64 bytes are then read back with a ranged get and sniffed. Anything that isn't audio/video is deleted again
+  (413 for a large image, 415 otherwise). A body shorter than its `content-length` makes the put fail (400).
+
+`media/` objects have no extension and no content type: the type is sniffed again (one 64-byte ranged read) when a
+tool uses the file. They are deliberately not served, since nothing needs a public link to them.
+
+### transcribe_audio / analyze_media
+
+Claude can't take audio or video input, so these tools hand the file to a model that can and return text.
+`runMediaTool` validates the arguments, resolves `source` and reserves one unit of `DAILY_LIMIT`:
+
+- YouTube links (`youtubeUrl` normalises watch, `youtu.be`, shorts, live and embed links) go to Gemini as
+  `{ type: "video", uri }`. Google fetches the video itself, so nothing is downloaded.
+- Uploaded ids read `media/<id>` (or `audio/<id>.wav`, so speech made by `text_to_speech` can be checked).
+- Other `http(s)` links are fetched. With a usable `content-type` (or file extension) and a `content-length` they
+  are streamed on. Otherwise they are read into memory, up to 20 MB, and sniffed.
+
+For Gemini the bytes go to the Files API by resumable upload (start, then `upload, finalize`) as a
+`FixedLengthStream`, so Google gets a `content-length` and the Worker does no base64 work. Inline base64 would cost
+CPU that the Free plan doesn't have for 100 MB files. Videos stay `PROCESSING` for a while, so the Worker polls the
+file until it is `ACTIVE`. Meanwhile the SSE keep-alives hold the MCP connection open. The file is deleted from
+Google in a `finally` (via `waitUntil`), and doesn't wait out its 48-hour expiry. The question goes to the
+Interactions API with `store: false`, like speech.
+
+Transcripts are prompt-driven: `transcribePrompt` asks for a verbatim transcript, with speaker paragraphs and
+`[MM:SS]` stamps unless turned off, and appends the user's `instructions` with priority. Clips use the video
+part's `processing` offsets. For audio, which has no such option, they are added to the prompt. An Interactions
+`status: "incomplete"` (output limit reached) is surfaced so Claude can continue with `start`/`end`.
+
+OpenAI's `gpt-transcribe` is offered for transcription only, so `transcribe_audio` works with just an OpenAI key.
+It returns plain text, and takes ≤ 25 MB, which is buffered because the endpoint is multipart. The diarizing
+OpenAI model was left out because it shuts down on February 26, 2027.
 
 ### list_images
 
@@ -128,12 +167,19 @@ only works through the Realtime API, which is built for live conversation and ha
 `/audio/` handles single byte ranges itself (`parseRange`) so players can seek and Safari can play the file.
 Multi-range or malformed headers get the whole file, which RFC 9110 allows.
 
+A `dialogue` becomes one `text` item per turn, each tagged with a `speech_metadata` annotation naming its speaker,
+and `speech_config` keeps the array form single-voice requests use, with one `{ speaker, voice }` entry per speaker.
+The API reference (where the field is typed as `structured_speech_config`) also allows `{ speakers: [...] }`, which
+the speech guide shows. The array was chosen because it is the shape already proven in production. Gemini takes
+at most two speakers per request. Speakers without a chosen voice get `Kore`/`Puck`, skipping a voice already
+taken so the two never sound the same.
+
 `MAX_TTS_CHARS` (5,000) is our own cap, not Google's: the guide publishes no input limit. It bounds the WAV to
 about 15 MB, since decoding base64 is the main CPU cost.
 
 ### Retention
 
-`wrangler.jsonc` declares a daily cron trigger. `scheduled()` lists `img/` and `audio/` and deletes objects whose
+`wrangler.jsonc` declares a daily cron trigger. `scheduled()` lists `img/`, `audio/` and `media/` and deletes objects whose
 `uploaded` time is older than `RETENTION_DAYS` (0 = keep forever), and `usage/` counters older than two
 days. It uses R2's `uploaded` timestamp, not the metadata, so uploads, generated images and audio are treated
 alike.
@@ -170,7 +216,10 @@ The HTML lives in a template literal, so it must not contain backticks or `${`.
   on the owner's bill; `DAILY_LIMIT` and the providers' own budgets bound the damage.
 - Image and audio links are public but unguessable (128-bit random ids). Uploads reuse the same id space.
 - Provider API keys stay in Worker secrets; nothing in a tool result or the viewer reveals them.
-- Remote image downloads are bounded in time (30 s) and size (20 MB), and only `http(s)` is allowed.
+- Remote image downloads are bounded in time (30 s) and size (20 MB), and only `http(s)` is allowed. Remote
+  audio/video downloads: 60 s to start, 100 MB (25 MB for OpenAI, 20 MB without a `content-length`).
+- Uploaded audio/video (`media/`) has no public route. It leaves the Worker only for the call that uses it, and
+  Google's copy is deleted afterwards.
 - CORS is open (`*`) because the token, not the origin, is the credential, and the viewer iframe must
   be able to `PUT` uploads. The Origin check on `/mcp` still rejects unknown browser origins.
 

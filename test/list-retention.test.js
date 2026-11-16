@@ -119,12 +119,14 @@ describe("retention (scheduled)", () => {
     expect(await purge({ RETENTION_DAYS: "1" })).toEqual(["img/edge.png", "img/old15.jpg", "img/old45.png", "usage/2026-10-01"]);
   });
 
-  it("deletes audio older than RETENTION_DAYS", async () => {
+  it("deletes audio and uploaded media older than RETENTION_DAYS", async () => {
     const audio = [
       { key: "audio/old.wav", uploaded: new Date(now - 15 * day) },
       { key: "audio/new.wav", uploaded: new Date(now - 3 * day) },
+      { key: "media/oldmedia", uploaded: new Date(now - 15 * day) },
+      { key: "media/newmedia", uploaded: new Date(now - 3 * day) },
     ];
-    expect(await purge({ RETENTION_DAYS: "14" }, audio)).toEqual(["audio/old.wav"]);
+    expect(await purge({ RETENTION_DAYS: "14" }, audio)).toEqual(["audio/old.wav", "media/oldmedia"]);
   });
 
   it("deletes nothing when retention is 0, unset or invalid", async () => {

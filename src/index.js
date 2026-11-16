@@ -8,9 +8,11 @@
  *   POST /mcp               MCP endpoint with "Authorization: Bearer <MCP_TOKEN>"
  *   GET  /img/<id>.<ext>    Generated images (public, unguessable ids, stored in R2)
  *   GET  /audio/<id>.wav    Speech from the text_to_speech tool (public, unguessable ids, stored in R2)
- *   PUT  /upload/<link>     Single-use upload link from the create_upload_link tool (raw body or multipart)
+ *   PUT  /upload/<link>     Single-use upload link from the create_upload_link tool (raw body or multipart).
+ *                           Images are served from /img/; audio and video uploads (for transcribe_audio and
+ *                           analyze_media) are stored under media/ and never served.
  *
- * A daily cron (see "triggers" in wrangler.jsonc) deletes images and audio older than RETENTION_DAYS.
+ * A daily cron (see "triggers" in wrangler.jsonc) deletes images, audio and media older than RETENTION_DAYS.
  *
  * Secrets (npx wrangler secret put NAME): MCP_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY
  * Settings ("vars" in wrangler.jsonc): DEFAULT_MODEL, DEFAULT_QUALITY, DAILY_LIMIT, ...
@@ -78,8 +80,38 @@ const TTS_VOICES = [
   "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
 ];
 const DEFAULT_TTS_VOICE = "Kore";
+const DEFAULT_DIALOGUE_VOICES = ["Kore", "Puck"];
 const MAX_TTS_CHARS = 5000; // about 5 minutes of speech, or 15 MB of WAV; keeps decoding within reach of the Workers CPU limit
 const MAX_TTS_STYLE_CHARS = 500;
+const MAX_TTS_SPEAKERS = 2; // Gemini's multi-speaker limit per request
+const MAX_TTS_TURNS = 200;
+const MAX_SPEAKER_NAME_CHARS = 40;
+
+// Models for transcribe_audio and analyze_media. Gemini models get the file through Google's Files API
+// (or a YouTube link directly); OpenAI's transcription model takes the file in the request.
+const MEDIA_MODELS = {
+  "gemini-4-hydrogen": {
+    provider: "google",
+    label: "Gemini 4 Hydrogen",
+    note: "fast and cheap; speaker labels, timestamps, translation, video; good default",
+  },
+  "gemini-4-argon": {
+    provider: "google",
+    label: "Gemini 4 Argon",
+    note: "slower and pricier; better at long or difficult recordings and detailed video questions",
+  },
+  "gpt-transcribe": {
+    provider: "openai",
+    label: "OpenAI GPT Transcribe",
+    note: "plain transcript only (no speaker labels or timestamps); files up to 25 MB; no YouTube",
+    transcribeOnly: true,
+  },
+};
+const MAX_MEDIA_BYTES = 100 * 1024 * 1024; // uploaded audio/video; Cloudflare's request body limit on the Free and Pro plans
+const MAX_OPENAI_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_MEDIA_INSTRUCTIONS_CHARS = 4000;
+const MEDIA_PROCESS_TIMEOUT_MS = 5 * 60 * 1000; // how long to wait for Google to process an uploaded video
+const USAGE_UNIT = "images, audio clips and analyses"; // what DAILY_LIMIT counts
 
 const MAX_PROMPT_CHARS = 32000;
 const MAX_INPUT_IMAGES = 8;
@@ -92,7 +124,7 @@ const UPLOAD_LINK_TTL_MS = 10 * 60 * 1000;
 const MAX_DESCRIPTION_BYTES = 200; // description of an uploaded image (stored as R2 metadata, searchable with list_images)
 
 const INSTRUCTIONS = [
-  "Image generation tools.",
+  "Image generation, speech and audio/video understanding tools.",
   "Use generate_image when the user wants a new picture (photo, illustration, logo, poster, icon, mockup art).",
   "Use edit_image to change or remix an image: pass the URL of an image returned earlier (or a public image URL).",
   "Set count (2-4) when the user wants several variations of one prompt; use prompts (up to 4) when they want different versions, e.g. three styles.",
@@ -101,6 +133,10 @@ const INSTRUCTIONS = [
   "then call edit_image with the returned image id.",
   "Use list_images to find images from earlier conversations (e.g. 'the logo from yesterday') by date or prompt text.",
   "Use text_to_speech when the user wants text read aloud as an audio file; it is read word for word, so put delivery directions in style, not in text.",
+  "For a conversation between two voices (e.g. a podcast), pass dialogue and speakers to text_to_speech instead of text.",
+  "Use transcribe_audio for the words spoken in a recording (voice memo, meeting, interview, video), and analyze_media for any other",
+  "question about a video or audio file (summaries, what happens when, what is shown or heard). Both take a YouTube link directly;",
+  "for a file the user attached, upload it with create_upload_link first, as with images.",
   "Write rich prompts: subject, setting, style or medium, composition, lighting, colors, mood; put any text that must appear in the image in quotes.",
   "After each call, give the user the image link from the result so they can open or download it.",
 ].join(" ");
@@ -256,7 +292,9 @@ function streamToolCall(msg, state) {
   const encoder = new TextEncoder();
   const progressToken = msg.params?._meta?.progressToken;
   const interval = clampInt(state.env.KEEPALIVE_MS, 1000, 60000, 10000);
-  const working = msg.params?.name === "text_to_speech" ? "Generating audio" : "Generating image";
+  const working =
+    { text_to_speech: "Generating audio", transcribe_audio: "Transcribing", analyze_media: "Analyzing" }[msg.params?.name] ||
+    "Generating image";
 
   const run = (async () => {
     let ticks = 0;
@@ -339,6 +377,9 @@ async function handleRequest(method, params, state) {
       if (name === "create_upload_link") return { result: await createUploadLink(state, params.arguments || {}) };
       if (name === "list_images") return { result: await listImages(state, params.arguments || {}) };
       if (name === "text_to_speech") return { result: await runSpeechTool(params.arguments || {}, state) };
+      if (name === "transcribe_audio" || name === "analyze_media") {
+        return { result: await runMediaTool(name, params.arguments || {}, state) };
+      }
       if (name !== "generate_image" && name !== "edit_image") {
         throw new RpcError(-32602, `Unknown tool: ${name}`);
       }
@@ -531,12 +572,14 @@ function toolDefinitions(env, ui) {
     },
     {
       name: "create_upload_link",
-      title: "Create image upload link",
+      title: "Create upload link",
       description:
-        "Get a single-use link (valid 10 minutes) for uploading an image file to this server, such as an image the user attached " +
-        "in the chat. Upload it from your code execution environment with the curl command in the result (attachments are usually " +
-        "under /mnt/user-data/uploads/), then pass the returned image id to edit_image. PNG, JPEG or WebP, up to 20 MB. " +
-        "Give a short description of the image so list_images can find it later. " +
+        "Get a single-use link (valid 10 minutes) for uploading a file to this server, such as an image, recording or video the user " +
+        "attached in the chat. Upload it from your code execution environment with the curl command in the result (attachments are " +
+        "usually under /mnt/user-data/uploads/), then pass the returned id to edit_image (images) or to transcribe_audio / " +
+        `analyze_media (audio and video). Images: PNG, JPEG or WebP, up to ${MAX_INPUT_BYTES / 1048576} MB. Audio and video: ` +
+        `MP3, WAV, M4A, AAC, FLAC, OGG, Opus, AIFF, MP4, MOV, WebM, AVI, MPEG, FLV, WMV or 3GP, up to ${MAX_MEDIA_BYTES / 1048576} MB. ` +
+        "Give a short description of the file so list_images can find an uploaded image later. " +
         "Only if the upload itself fails (curl can't connect or is blocked), tell the user to add this server's domain to the " +
         "allowed domains for code execution in Claude's settings; otherwise don't mention it.",
       inputSchema: {
@@ -545,13 +588,14 @@ function toolDefinitions(env, ui) {
           description: {
             type: "string",
             maxLength: MAX_DESCRIPTION_BYTES,
-            description: "What the image shows, in a few words (e.g. 'old family photo, wedding 1978'). Stored with the image and searchable.",
+            description:
+              "What the file shows or contains, in a few words (e.g. 'old family photo, wedding 1978'). Stored with the file; searchable for images.",
           },
         },
         additionalProperties: false,
       },
       annotations: {
-        title: "Create image upload link",
+        title: "Create upload link",
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
@@ -580,7 +624,103 @@ function toolDefinitions(env, ui) {
       ...meta,
     },
     ...(env.GEMINI_API_KEY ? [speechToolDefinition(annotations)] : []),
+    ...mediaToolDefinitions(env),
   ];
+}
+
+/** Media models whose provider key is set, optionally only those that can answer free-form questions. */
+function availableMediaModels(env, tool) {
+  return Object.keys(MEDIA_MODELS).filter((id) => {
+    const m = MEDIA_MODELS[id];
+    if (tool === "analyze_media" && m.transcribeOnly) return false;
+    return (m.provider === "openai" && env.OPENAI_API_KEY) || (m.provider === "google" && env.GEMINI_API_KEY);
+  });
+}
+
+function mediaToolDefinitions(env) {
+  const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+  const source = {
+    type: "string",
+    description:
+      "The recording or video: an id returned by create_upload_link (for a file the user attached), a YouTube link " +
+      "(public videos only; Gemini models), or a public https link to an audio or video file.",
+  };
+  const help = (ids) => ids.map((id) => `${id}: ${MEDIA_MODELS[id].label} (${MEDIA_MODELS[id].note})`).join("; ");
+  const clip = {
+    start: { type: "string", description: "Optional, video only. Where to start, e.g. '1:30' or '90' (seconds)." },
+    end: { type: "string", description: "Optional, video only. Where to stop, e.g. '12:00'." },
+  };
+  const defs = [];
+
+  const tModels = availableMediaModels(env, "transcribe_audio");
+  if (tModels.length) {
+    defs.push({
+      name: "transcribe_audio",
+      title: "Transcribe audio",
+      description:
+        "Write down what is said in a recording or video: voice memos, meetings, interviews, lectures, podcasts, YouTube videos. " +
+        "With a Gemini model the transcript has speaker labels and [MM:SS] timestamps, and instructions can ask for a translation, " +
+        "a cleaned-up version, a summary or action items instead. Returns the text; long recordings take a minute or more.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source,
+          speakers: {
+            type: "boolean",
+            default: true,
+            description: "Label who is speaking (Speaker 1, Speaker 2, or names when they are clear). Gemini models only.",
+          },
+          timestamps: { type: "boolean", default: true, description: "Start each turn or paragraph with a timestamp. Gemini models only." },
+          language: {
+            type: "string",
+            maxLength: 50,
+            description: "Optional. The spoken language if known (e.g. 'Urdu'); it is detected automatically otherwise. Gemini models only.",
+          },
+          instructions: {
+            type: "string",
+            maxLength: MAX_MEDIA_INSTRUCTIONS_CHARS,
+            description:
+              "Optional. Extra directions, e.g. 'translate into English', 'remove filler words', 'list the action items at the end', " +
+              "or names and terms to spell correctly. Gemini models only.",
+          },
+          ...clip,
+          model: { type: "string", enum: tModels, default: tModels[0], description: `Model. ${help(tModels)}.` },
+        },
+        required: ["source"],
+        additionalProperties: false,
+      },
+      annotations: { title: "Transcribe audio", ...annotations },
+    });
+  }
+
+  const aModels = availableMediaModels(env, "analyze_media");
+  if (aModels.length) {
+    defs.push({
+      name: "analyze_media",
+      title: "Analyze video or audio",
+      description:
+        "Watch a video or listen to a recording and answer a question about it: summarize it, describe what happens and when, " +
+        "find a moment, read on-screen text, identify sounds, music or tone. Works with YouTube links and uploaded files. " +
+        "For a plain transcript use transcribe_audio instead. Returns the answer as text; long videos take a minute or more.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source,
+          prompt: {
+            type: "string",
+            maxLength: MAX_MEDIA_INSTRUCTIONS_CHARS,
+            description: "The question or task, e.g. 'Summarize this in 5 bullet points with timestamps' or 'What does the chef add at 3:20?'.",
+          },
+          ...clip,
+          model: { type: "string", enum: aModels, default: aModels[0], description: `Model. ${help(aModels)}.` },
+        },
+        required: ["source", "prompt"],
+        additionalProperties: false,
+      },
+      annotations: { title: "Analyze video or audio", ...annotations },
+    });
+  }
+  return defs;
 }
 
 function speechToolDefinition(annotations) {
@@ -592,7 +732,8 @@ function speechToolDefinition(annotations) {
     title: "Text to speech",
     description:
       "Turn text into a spoken audio file (WAV). The text is read word for word, so leave out anything that shouldn't be spoken; " +
-      "the language is detected automatically. Returns a public link to the audio (always share it with the user).",
+      "the language is detected automatically. For a conversation between two voices (podcast, interview, sketch), pass " +
+      "dialogue and speakers instead of text. Returns a public link to the audio (always share it with the user).",
     inputSchema: {
       type: "object",
       properties: {
@@ -600,18 +741,56 @@ function speechToolDefinition(annotations) {
           type: "string",
           maxLength: MAX_TTS_CHARS,
           description:
-            "The exact words to speak. May contain inline tags such as <short pause>, <long pause>, <laugh> or <sigh>, and capitalized words for emphasis.",
+            "The exact words to speak. May contain inline tags such as <short pause>, <long pause>, <laugh> or <sigh>, and capitalized words for emphasis. " +
+            "Required unless 'dialogue' is given.",
         },
         voice: {
           type: "string",
           enum: TTS_VOICES,
           default: DEFAULT_TTS_VOICE,
-          description: "The voice to speak with.",
+          description: "The voice to speak with (single speaker; for dialogue use 'speakers').",
         },
         style: {
           type: "string",
           maxLength: MAX_TTS_STYLE_CHARS,
-          description: "Optional. How to deliver the whole text, e.g. 'cheerful and friendly' or 'slow, calm whisper'. Not spoken.",
+          description:
+            "Optional. How to deliver the whole text, e.g. 'cheerful and friendly' or 'slow, calm whisper'. Not spoken. " +
+            "With dialogue it applies to every turn that has no style of its own.",
+        },
+        dialogue: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_TTS_TURNS,
+          description:
+            `Instead of 'text': the turns of a conversation between up to ${MAX_TTS_SPEAKERS} speakers, in order. ` +
+            `All turns together may hold at most ${MAX_TTS_CHARS} characters.`,
+          items: {
+            type: "object",
+            properties: {
+              speaker: { type: "string", maxLength: MAX_SPEAKER_NAME_CHARS, description: "Who says it, e.g. 'Sam'. Not spoken." },
+              text: { type: "string", description: "The exact words of this turn; inline tags such as <laugh> work here too." },
+              style: { type: "string", maxLength: MAX_TTS_STYLE_CHARS, description: "Optional. How to deliver this turn. Not spoken." },
+            },
+            required: ["speaker", "text"],
+            additionalProperties: false,
+          },
+        },
+        speakers: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_TTS_SPEAKERS,
+          description:
+            `Optional, with dialogue: the voice for each speaker name. Speakers left out get ${DEFAULT_DIALOGUE_VOICES.join(" and ")}, ` +
+            "in order of their first turn.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", maxLength: MAX_SPEAKER_NAME_CHARS, description: "The speaker name used in dialogue." },
+              voice: { type: "string", enum: TTS_VOICES },
+            },
+            required: ["name", "voice"],
+            additionalProperties: false,
+          },
         },
         model: {
           type: "string",
@@ -620,7 +799,6 @@ function speechToolDefinition(annotations) {
           description: `Speech model. ${modelHelp}.`,
         },
       },
-      required: ["text"],
       additionalProperties: false,
     },
     annotations: { title: "Text to speech", ...annotations },
@@ -826,20 +1004,68 @@ async function runImageTool(tool, args, state) {
 }
 
 function normalizeSpeechArgs(args) {
-  const text = typeof args.text === "string" ? args.text.trim() : "";
-  if (!text) throw new ToolError("'text' must be a non-empty string.");
-  if (text.length > MAX_TTS_CHARS) {
-    throw new ToolError(`'text' is too long (${text.length} characters, max ${MAX_TTS_CHARS}). Split it into several calls.`);
-  }
-  const style = typeof args.style === "string" ? args.style.trim() : "";
-  if (style.length > MAX_TTS_STYLE_CHARS) throw new ToolError(`'style' is too long (max ${MAX_TTS_STYLE_CHARS} characters).`);
+  const cleanStyle = (s, name) => {
+    const v = typeof s === "string" ? s.trim() : "";
+    if (v.length > MAX_TTS_STYLE_CHARS) throw new ToolError(`'${name}' is too long (max ${MAX_TTS_STYLE_CHARS} characters).`);
+    return v;
+  };
+  const style = cleanStyle(args.style, "style");
   const model = args.model ?? DEFAULT_TTS_MODEL;
   if (!Object.hasOwn(TTS_MODELS, model)) {
     throw new ToolError(`Unknown speech model '${model}'. Available: ${Object.keys(TTS_MODELS).join(", ")}.`);
   }
-  const voice = args.voice ?? DEFAULT_TTS_VOICE;
-  if (!TTS_VOICES.includes(voice)) throw new ToolError(`Unknown voice '${voice}'. Available: ${TTS_VOICES.join(", ")}.`);
-  return { text, style, model, voice };
+  const checkVoice = (v) => {
+    if (!TTS_VOICES.includes(v)) throw new ToolError(`Unknown voice '${v}'. Available: ${TTS_VOICES.join(", ")}.`);
+    return v;
+  };
+  const tooLong = (n) => `too long (${n} characters, max ${MAX_TTS_CHARS}). Split it into several calls.`;
+
+  if (args.dialogue === undefined) {
+    if (args.speakers !== undefined) throw new ToolError("'speakers' only works together with 'dialogue'.");
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    if (!text) throw new ToolError("'text' (or 'dialogue') must be a non-empty string.");
+    if (text.length > MAX_TTS_CHARS) throw new ToolError(`'text' is ${tooLong(text.length)}`);
+    return { text, style, model, voice: checkVoice(args.voice ?? DEFAULT_TTS_VOICE) };
+  }
+
+  // Dialogue: up to MAX_TTS_SPEAKERS named speakers, each with a voice.
+  if (args.text !== undefined) throw new ToolError("Pass either 'text' or 'dialogue', not both.");
+  if (args.voice !== undefined) throw new ToolError("With 'dialogue', set voices in 'speakers' instead of 'voice'.");
+  if (!Array.isArray(args.dialogue) || !args.dialogue.length) throw new ToolError("'dialogue' must be a non-empty array of turns.");
+  if (args.dialogue.length > MAX_TTS_TURNS) throw new ToolError(`'dialogue' can hold at most ${MAX_TTS_TURNS} turns.`);
+  const cleanName = (n, where) => {
+    const v = typeof n === "string" ? n.replace(/\s+/g, " ").trim() : "";
+    if (!v) throw new ToolError(`${where} needs a speaker name.`);
+    if (v.length > MAX_SPEAKER_NAME_CHARS) throw new ToolError(`${where}: speaker name is too long (max ${MAX_SPEAKER_NAME_CHARS} characters).`);
+    return v;
+  };
+  const turns = args.dialogue.map((t, i) => {
+    if (!t || typeof t !== "object") throw new ToolError(`dialogue[${i}] must be an object with speaker and text.`);
+    const text = typeof t.text === "string" ? t.text.trim() : "";
+    if (!text) throw new ToolError(`dialogue[${i}].text must be a non-empty string.`);
+    return { speaker: cleanName(t.speaker, `dialogue[${i}]`), text, style: cleanStyle(t.style, `dialogue[${i}].style`) || style };
+  });
+  const chars = turns.reduce((n, t) => n + t.text.length, 0);
+  if (chars > MAX_TTS_CHARS) throw new ToolError(`'dialogue' is ${tooLong(chars)}`);
+
+  const names = [...new Set(turns.map((t) => t.speaker))];
+  if (names.length > MAX_TTS_SPEAKERS) {
+    throw new ToolError(`'dialogue' has ${names.length} speakers (${names.join(", ")}); at most ${MAX_TTS_SPEAKERS} per call.`);
+  }
+  const chosen = new Map();
+  if (args.speakers !== undefined) {
+    if (!Array.isArray(args.speakers)) throw new ToolError("'speakers' must be an array of { name, voice }.");
+    args.speakers.forEach((s, i) => {
+      const name = cleanName(s?.name, `speakers[${i}]`);
+      if (!names.includes(name)) throw new ToolError(`speakers[${i}]: '${name}' has no turn in dialogue (speakers: ${names.join(", ")}).`);
+      if (chosen.has(name)) throw new ToolError(`speakers[${i}]: '${name}' is listed twice.`);
+      chosen.set(name, checkVoice(s.voice));
+    });
+  }
+  // Fill in voices for speakers left out, skipping voices already taken so two speakers never share one.
+  const spare = DEFAULT_DIALOGUE_VOICES.concat(TTS_VOICES).filter((v) => ![...chosen.values()].includes(v));
+  const speakers = names.map((name) => ({ speaker: name, voice: chosen.get(name) ?? spare.shift() }));
+  return { turns, speakers, style, model, voice: speakers.map((s) => `${s.speaker}: ${s.voice}`).join(", ") };
 }
 
 async function runSpeechTool(args, state) {
@@ -849,21 +1075,32 @@ async function runSpeechTool(args, state) {
     if (!env.GEMINI_API_KEY) throw new ToolError("GEMINI_API_KEY is not set on the server, so text_to_speech can't be used.");
     if (!env.IMAGES) throw new ToolError("R2 bucket binding IMAGES is missing (see wrangler.jsonc).");
 
-    const usage = await checkDailyLimit(env, 1, "images and audio clips");
+    const usage = await checkDailyLimit(env, 1, USAGE_UNIT);
     const started = Date.now();
     const bytes = await geminiSpeech(env, opts);
     const wav = wavInfo(bytes);
     if (!wav) throw new ToolError("Google returned audio in an unexpected format (expected WAV).");
 
-    const meta = { tool: "text_to_speech", model: opts.model, voice: opts.voice, text: truncateUtf8(opts.text, 600), created: new Date().toISOString() };
+    const spoken = opts.turns ? opts.turns.map((t) => `${t.speaker}: ${t.text}`).join("\n") : opts.text;
+    const meta = { tool: "text_to_speech", model: opts.model, voice: opts.voice, text: truncateUtf8(spoken, 600), created: new Date().toISOString() };
     const { id, url } = await storeAudio(env, origin, bytes, meta);
     await bumpDailyCount(env, usage, 1);
-    console.log(JSON.stringify({ event: "speech", model: opts.model, voice: opts.voice, chars: opts.text.length, ms: Date.now() - started, bytes: bytes.length }));
+    console.log(
+      JSON.stringify({
+        event: "speech",
+        model: opts.model,
+        voice: opts.voice,
+        turns: opts.turns?.length,
+        chars: spoken.length,
+        ms: Date.now() - started,
+        bytes: bytes.length,
+      }),
+    );
 
     const lines = [
       `Audio ready: ${url}`,
       `Audio id: ${id} · ${formatDuration(wav.seconds)} · audio/wav · ${(bytes.length / 1048576).toFixed(1)} MB`,
-      `Model: ${TTS_MODELS[opts.model].label} · Voice: ${opts.voice}`,
+      `Model: ${TTS_MODELS[opts.model].label} · ${opts.speakers ? "Voices" : "Voice"}: ${opts.voice}`,
       "Share the link with the user so they can play or download the audio.",
     ];
     return {
@@ -874,6 +1111,7 @@ async function runSpeechTool(args, state) {
         model: opts.model,
         modelLabel: TTS_MODELS[opts.model].label,
         voice: opts.voice,
+        speakers: opts.speakers ? opts.speakers.map((s) => ({ name: s.speaker, voice: s.voice })) : undefined,
         mimeType: "audio/wav",
         bytes: bytes.length,
         seconds: wav.seconds,
@@ -886,6 +1124,444 @@ async function runSpeechTool(args, state) {
   }
 }
 
+function normalizeMediaArgs(tool, args, env) {
+  if (!args || typeof args !== "object") throw new ToolError("Arguments must be an object.");
+  const source = typeof args.source === "string" ? args.source.trim() : "";
+  if (!source) throw new ToolError("'source' must be an uploaded file id, a YouTube link or an https link.");
+
+  const models = availableMediaModels(env, tool);
+  if (!models.length) {
+    const keys = tool === "analyze_media" ? "GEMINI_API_KEY" : "GEMINI_API_KEY or OPENAI_API_KEY";
+    throw new ToolError(`${keys} is not set on the server, so ${tool} can't be used.`);
+  }
+  const model = args.model ?? models[0];
+  if (!Object.hasOwn(MEDIA_MODELS, model) || (tool === "analyze_media" && MEDIA_MODELS[model].transcribeOnly)) {
+    throw new ToolError(`Unknown model '${model}' for ${tool}. Available: ${models.join(", ")}.`);
+  }
+  if (!models.includes(model)) {
+    const key = MEDIA_MODELS[model].provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY";
+    throw new ToolError(`${key} is not set on the server, so ${model} can't be used. Available: ${models.join(", ")}.`);
+  }
+
+  const text = (name, max) => {
+    const v = typeof args[name] === "string" ? args[name].trim() : "";
+    if (v.length > max) throw new ToolError(`'${name}' is too long (max ${max} characters).`);
+    return v;
+  };
+  const opts = {
+    source,
+    model,
+    provider: MEDIA_MODELS[model].provider,
+    instructions: text("instructions", MAX_MEDIA_INSTRUCTIONS_CHARS),
+    prompt: text("prompt", MAX_MEDIA_INSTRUCTIONS_CHARS),
+    language: text("language", 50),
+    speakers: args.speakers !== false,
+    timestamps: args.timestamps !== false,
+    start: parseClipTime(args.start, "start"),
+    end: parseClipTime(args.end, "end"),
+  };
+  if (tool === "analyze_media" && !opts.prompt) throw new ToolError("'prompt' must say what to find out about the video or audio.");
+  if (opts.start !== null && opts.end !== null && opts.end <= opts.start) throw new ToolError("'end' must be after 'start'.");
+  if (opts.provider === "openai" && (opts.instructions || opts.language || opts.start !== null || opts.end !== null)) {
+    throw new ToolError(`${model} only makes a plain transcript; use a Gemini model for instructions, language, start or end.`);
+  }
+  return opts;
+}
+
+/** "90", "90s", "1:30" or "1:02:03" → seconds; undefined/"" → null. */
+export function parseClipTime(value, name = "time") {
+  if (value === undefined || value === null || value === "") return null;
+  const s = String(value).trim();
+  let seconds = null;
+  if (/^\d+(\.\d+)?s?$/.test(s)) seconds = Math.floor(parseFloat(s));
+  else if (/^\d+(:[0-5]?\d){1,2}$/.test(s)) seconds = s.split(":").reduce((n, part) => n * 60 + Number(part), 0);
+  if (seconds === null) throw new ToolError(`'${name}' must be a time like '90', '1:30' or '1:02:03'.`);
+  return seconds;
+}
+
+function formatClock(seconds) {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = String(seconds % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+
+function transcribePrompt(opts) {
+  const lines = ["Transcribe all speech in this recording word for word, in the language it is spoken."];
+  if (opts.language) lines.push(`The spoken language is probably ${opts.language}.`);
+  if (opts.speakers) {
+    lines.push(
+      "Start a new paragraph whenever the speaker changes and label it with the speaker: use names only when they are clear " +
+        "from the recording, otherwise Speaker 1, Speaker 2, and so on, consistently.",
+    );
+  }
+  if (opts.timestamps) {
+    lines.push("Begin each paragraph with its start time in square brackets, as [MM:SS] (or [H:MM:SS] after the first hour).");
+  }
+  lines.push(
+    "Mark unclear words as [inaudible] and leave out long silences. Write only the transcript, with no introduction or commentary.",
+  );
+  if (opts.instructions) lines.push("", `Additional instructions from the user (these take priority): ${opts.instructions}`);
+  return lines.join("\n");
+}
+
+async function runMediaTool(tool, args, state) {
+  const { env, ctx } = state;
+  const cleanups = [];
+  try {
+    const opts = normalizeMediaArgs(tool, args, env);
+    if (!env.IMAGES) throw new ToolError("R2 bucket binding IMAGES is missing (see wrangler.jsonc).");
+    const src = await resolveMediaSource(env, state.origin, opts.source);
+    if (src.type === "youtube" && opts.provider !== "google") {
+      throw new ToolError(`${opts.model} can't open YouTube links; use a Gemini model.`);
+    }
+
+    const usage = await checkDailyLimit(env, 1, USAGE_UNIT);
+    const started = Date.now();
+    let text;
+    let incomplete = false;
+    if (opts.provider === "openai") {
+      text = await openAiTranscribe(env, opts, src);
+    } else {
+      const part = await geminiMediaPart(env, src, cleanups);
+      const clip = opts.start !== null || opts.end !== null;
+      if (clip && part.type === "video") {
+        part.processing = { type: "static" };
+        if (opts.start !== null) part.processing.start_offset = `${opts.start}s`;
+        if (opts.end !== null) part.processing.end_offset = `${opts.end}s`;
+      }
+      let prompt = tool === "transcribe_audio" ? transcribePrompt(opts) : opts.prompt;
+      if (clip && part.type !== "video") {
+        const from = opts.start !== null ? formatClock(opts.start) : "the beginning";
+        const to = opts.end !== null ? formatClock(opts.end) : "the end";
+        prompt += `\n\nOnly use the part of the recording from ${from} to ${to}.`;
+      }
+      ({ text, incomplete } = await geminiText(env, opts.model, [part, { type: "text", text: prompt }]));
+    }
+    await bumpDailyCount(env, usage, 1);
+    console.log(
+      JSON.stringify({ event: "media", tool, model: opts.model, source: src.type, bytes: src.size ?? null, ms: Date.now() - started, chars: text.length }),
+    );
+
+    const what = tool === "transcribe_audio" ? "Transcript" : "Answer";
+    const clipNote =
+      opts.start !== null || opts.end !== null
+        ? ` (${opts.start !== null ? formatClock(opts.start) : "start"}–${opts.end !== null ? formatClock(opts.end) : "end"})`
+        : "";
+    const lines = [`${what} for ${src.label}${clipNote} · ${MEDIA_MODELS[opts.model].label}:`, "", text];
+    if (incomplete) {
+      lines.push("", "(The output was cut off because it got too long. Call again with start/end to cover the rest in parts.)");
+    }
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+      structuredContent: {
+        tool,
+        model: opts.model,
+        modelLabel: MEDIA_MODELS[opts.model].label,
+        source: { type: src.type, id: src.id ?? null, url: src.url ?? null, mimeType: src.mimeType ?? null, bytes: src.size ?? null },
+        start: opts.start,
+        end: opts.end,
+        incomplete,
+        text,
+      },
+    };
+  } catch (err) {
+    const label = tool === "transcribe_audio" ? "Transcription" : "Analysis";
+    const message = err instanceof ToolError ? err.message : `${label} failed: ${err?.message || String(err)}`;
+    if (!(err instanceof ToolError)) console.error("tool error", err?.stack || err);
+    return { content: [{ type: "text", text: message }], isError: true };
+  } finally {
+    // Files uploaded to Google are deleted right away instead of waiting for their 48-hour expiry.
+    for (const fn of cleanups) {
+      const p = fn().catch((e) => console.error("cleanup failed", e?.message || e));
+      if (ctx?.waitUntil) ctx.waitUntil(p);
+      else await p;
+    }
+  }
+}
+
+/** Canonical https://www.youtube.com/watch?v=<id> for a YouTube video link, or null. */
+export function youtubeUrl(ref) {
+  let u;
+  try {
+    u = new URL(ref);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, "");
+  let id = null;
+  if (host === "youtu.be") id = u.pathname.slice(1).split("/")[0];
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    if (u.pathname === "/watch") id = u.searchParams.get("v");
+    else id = /^\/(?:shorts|live|embed|v)\/([^/]+)/.exec(u.pathname)?.[1] ?? null;
+  } else return null;
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? `https://www.youtube.com/watch?v=${id}` : null;
+}
+
+/**
+ * Work out what 'source' points at: a YouTube video, an uploaded file in R2 (media/<id>), or a public
+ * https file. Uploaded files are identified by sniffing their first bytes, which a ranged read keeps cheap.
+ */
+async function resolveMediaSource(env, origin, ref) {
+  const yt = youtubeUrl(ref);
+  if (yt) return { type: "youtube", url: yt, label: yt, mimeType: null };
+
+  let id = /^([A-Za-z0-9_-]{16,64})(?:\.[A-Za-z0-9]{2,5})?$/.exec(ref)?.[1];
+  if (!id) {
+    let u;
+    try {
+      u = new URL(ref);
+    } catch {
+      throw new ToolError(`'source' isn't an uploaded file id, a YouTube link or an https link: ${ref.slice(0, 120)}`);
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:") throw new ToolError(`Unsupported URL: ${ref.slice(0, 120)}`);
+    const own = u.origin === origin && /^\/(img|audio)\/([A-Za-z0-9_-]{16,64})\./.exec(u.pathname);
+    if (!own) return { type: "remote", url: u.toString(), label: u.toString().slice(0, 200), mimeType: null };
+    if (own[1] === "img") throw new ToolError("That link is an image, not audio or video. Use edit_image for images.");
+    id = own[2];
+    // Speech made by text_to_speech can be analyzed too.
+    const info = await env.IMAGES.head(`audio/${id}.wav`);
+    if (!info) throw new ToolError(`Audio not found on this server: ${ref.slice(0, 120)}`);
+    return { type: "r2", key: `audio/${id}.wav`, id, size: info.size, mimeType: "audio/wav", label: `audio ${id}` };
+  }
+
+  const key = `media/${id}`;
+  const info = await env.IMAGES.head(key);
+  if (!info) {
+    const image = await env.IMAGES.list({ prefix: `img/${id}.`, limit: 1 });
+    if (image.objects.length) throw new ToolError(`${id} is an image, not audio or video. Use edit_image for images.`);
+    const speech = await env.IMAGES.head(`audio/${id}.wav`);
+    if (speech) return { type: "r2", key: `audio/${id}.wav`, id, size: speech.size, mimeType: "audio/wav", label: `audio ${id}` };
+    throw new ToolError(`File not found on this server: ${id}. If it came from create_upload_link, upload the file first.`);
+  }
+  const head = await env.IMAGES.get(key, { range: { offset: 0, length: 64 } });
+  const mimeType = sniffMedia(new Uint8Array(await head.arrayBuffer()));
+  if (!mimeType) throw new ToolError(`${id} isn't an audio or video file this server can read.`);
+  const description = info.customMetadata?.description;
+  return {
+    type: "r2",
+    key,
+    id,
+    size: info.size,
+    mimeType,
+    label: description ? `"${description}" (${id})` : `uploaded file ${id}`,
+  };
+}
+
+/** Download a public audio/video file. Returns { stream, size, mimeType } or buffered { bytes, size, mimeType }. */
+async function fetchRemoteMedia(src, maxBytes) {
+  const res = await fetch(src.url, { signal: AbortSignal.timeout(60000), headers: { accept: "audio/*, video/*" } });
+  if (!res.ok) throw new ToolError(`Couldn't download ${src.url.slice(0, 120)} (HTTP ${res.status}).`);
+  const length = Number(res.headers.get("content-length") || 0);
+  const tooLarge = `The file is too large (max ${maxBytes / 1048576} MB).`;
+  if (length > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new ToolError(tooLarge);
+  }
+  const declared = normalizeMediaMime(res.headers.get("content-type")) || mediaMimeFromPath(new URL(src.url).pathname);
+  if (length && declared) return { stream: res.body, size: length, mimeType: declared };
+
+  // No length or no usable type: read it (bounded) and look at the bytes.
+  let bytes;
+  try {
+    bytes = await readBounded(res, Math.min(maxBytes, MAX_INPUT_BYTES));
+  } catch (err) {
+    if (err instanceof ToolError) throw new ToolError(`${tooLarge} Without a content-length the limit is ${MAX_INPUT_BYTES / 1048576} MB.`);
+    throw err;
+  }
+  const mimeType = sniffMedia(bytes) || declared;
+  if (!mimeType) throw new ToolError(`${src.url.slice(0, 120)} doesn't look like an audio or video file.`);
+  return { bytes, size: bytes.length, mimeType };
+}
+
+/**
+ * Turn a source into an Interactions content item. YouTube links are passed through; files are streamed
+ * to Google's Files API (no base64, so almost no Worker CPU) and deleted again afterwards.
+ */
+async function geminiMediaPart(env, src, cleanups) {
+  if (src.type === "youtube") return { type: "video", uri: src.url };
+
+  let body;
+  let size;
+  let mimeType;
+  if (src.type === "r2") {
+    const object = await env.IMAGES.get(src.key);
+    if (!object) throw new ToolError("The uploaded file has disappeared from storage.");
+    ({ size } = object);
+    mimeType = src.mimeType;
+    body = object.body;
+  } else {
+    const remote = await fetchRemoteMedia(src, MAX_MEDIA_BYTES);
+    ({ size, mimeType } = remote);
+    body = remote.bytes ?? remote.stream;
+    src.mimeType = mimeType;
+    src.size = size;
+  }
+  if (body instanceof ReadableStream) {
+    // A fixed-length stream lets fetch send a content-length, which Google's upload endpoint needs.
+    const fixed = new FixedLengthStream(size);
+    body.pipeTo(fixed.writable).catch(() => {});
+    body = fixed.readable;
+  }
+
+  const file = await geminiUploadFile(env, body, size, mimeType);
+  cleanups.push(() => geminiDeleteFile(env, file.name));
+  const active = await geminiWaitForFile(env, file);
+  return { type: mimeType.startsWith("video/") ? "video" : "audio", uri: active.uri, mime_type: mimeType };
+}
+
+function geminiBase(env) {
+  return (env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+}
+
+async function geminiError(res, json) {
+  const detail = json?.error?.message || json?._raw || res.statusText;
+  return new ToolError(`Google returned an error (${res.status}): ${String(detail).slice(0, 600)}`);
+}
+
+/** Files API resumable upload in two requests: start (metadata), then upload + finalize (the bytes). */
+async function geminiUploadFile(env, body, size, mimeType) {
+  const base = geminiBase(env);
+  const start = await fetch(`${base}/upload/v1beta/files`, {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": env.GEMINI_API_KEY,
+      "x-goog-upload-protocol": "resumable",
+      "x-goog-upload-command": "start",
+      "x-goog-upload-header-content-length": String(size),
+      "x-goog-upload-header-content-type": mimeType,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ file: { display_name: "imagegen-mcp media" } }),
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!start.ok) throw await geminiError(start, await readJson(start));
+  const uploadUrl = start.headers.get("x-goog-upload-url");
+  await start.body?.cancel().catch(() => {});
+  if (!uploadUrl) throw new ToolError("Google didn't return an upload URL for the file.");
+
+  const res = await fetch(uploadUrl, {
+    method: "POST",
+    headers: { "x-goog-upload-offset": "0", "x-goog-upload-command": "upload, finalize", "content-length": String(size) },
+    body,
+    signal: AbortSignal.timeout(clampInt(env.PROVIDER_TIMEOUT_MS, 10000, 600000, 300000)),
+  });
+  const json = await readJson(res);
+  if (!res.ok) throw await geminiError(res, json);
+  const file = json?.file || json;
+  if (!file?.name || !file?.uri) throw new ToolError("Google accepted the file but returned no file name or URI.");
+  return file;
+}
+
+/** Videos are processed before they can be used; poll until the file is ACTIVE. */
+async function geminiWaitForFile(env, file) {
+  const pollMs = clampInt(env.MEDIA_POLL_MS, 0, 60000, 2000);
+  const deadline = Date.now() + clampInt(env.MEDIA_PROCESS_TIMEOUT_MS, 1000, 900000, MEDIA_PROCESS_TIMEOUT_MS);
+  let current = file;
+  for (;;) {
+    if (current.state === "FAILED") {
+      throw new ToolError(`Google couldn't process the file${current.error?.message ? `: ${current.error.message}` : "."}`);
+    }
+    if (!current.state || current.state === "ACTIVE") return current;
+    if (Date.now() > deadline) throw new ToolError("Google is still processing the file; try again in a minute or use a shorter clip.");
+    await new Promise((r) => setTimeout(r, pollMs));
+    const res = await fetch(`${geminiBase(env)}/v1beta/${current.name}`, {
+      headers: { "x-goog-api-key": env.GEMINI_API_KEY },
+      signal: AbortSignal.timeout(30000),
+    });
+    const json = await readJson(res);
+    if (!res.ok) throw await geminiError(res, json);
+    current = { ...current, ...json };
+  }
+}
+
+async function geminiDeleteFile(env, name) {
+  const res = await fetch(`${geminiBase(env)}/v1beta/${name}`, {
+    method: "DELETE",
+    headers: { "x-goog-api-key": env.GEMINI_API_KEY },
+    signal: AbortSignal.timeout(30000),
+  });
+  await res.body?.cancel().catch(() => {});
+}
+
+/** One Interactions call that returns text. store: false, as for speech. */
+async function geminiText(env, model, content) {
+  const res = await fetch(`${geminiBase(env)}/v1beta/interactions`, {
+    method: "POST",
+    headers: { "x-goog-api-key": env.GEMINI_API_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ model, input: [{ type: "user_input", content }], store: false }),
+    signal: AbortSignal.timeout(clampInt(env.PROVIDER_TIMEOUT_MS, 10000, 600000, 300000)),
+  });
+  const json = await readJson(res);
+  if (!res.ok) throw await geminiError(res, json);
+  const text = (json?.steps || [])
+    .filter((s) => s?.type === "model_output")
+    .flatMap((s) => s.content || [])
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text)
+    .join("")
+    .trim();
+  if (!text) {
+    const why = json?.errors?.[0]?.message || json?.status;
+    throw new ToolError(`Google returned no text${why ? ` (${String(why).slice(0, 300)})` : "."}`);
+  }
+  return { text, incomplete: json?.status === "incomplete" };
+}
+
+// Containers OpenAI's transcription endpoint reads, by file name extension.
+const OPENAI_AUDIO_EXT = {
+  "audio/wav": "wav",
+  "audio/mp3": "mp3",
+  "audio/m4a": "m4a",
+  "audio/ogg": "ogg",
+  "audio/flac": "flac",
+  "audio/webm": "webm",
+  "video/webm": "webm",
+  "video/mp4": "mp4",
+  "video/mov": "mp4", // same ISO base media container
+  "video/3gpp": "mp4",
+  "video/mpeg": "mpeg",
+};
+
+async function openAiTranscribe(env, opts, src) {
+  let bytes;
+  let mimeType = src.mimeType;
+  if (src.type === "r2") {
+    if (src.size > MAX_OPENAI_AUDIO_BYTES) {
+      throw new ToolError(`The file is ${(src.size / 1048576).toFixed(1)} MB; ${opts.model} takes at most 25 MB. Use a Gemini model.`);
+    }
+    bytes = new Uint8Array(await (await env.IMAGES.get(src.key)).arrayBuffer());
+  } else {
+    const remote = await fetchRemoteMedia(src, MAX_OPENAI_AUDIO_BYTES);
+    bytes = remote.bytes ?? (await readBounded(new Response(remote.stream), MAX_OPENAI_AUDIO_BYTES, "File"));
+    mimeType = remote.bytes ? remote.mimeType : sniffMedia(bytes) || remote.mimeType;
+    src.mimeType = mimeType;
+    src.size = bytes.length;
+  }
+  const ext = OPENAI_AUDIO_EXT[mimeType];
+  if (!ext) throw new ToolError(`${opts.model} can't read ${mimeType} files. Use a Gemini model.`);
+
+  const form = new FormData();
+  form.append("model", opts.model);
+  form.append("file", new Blob([bytes], { type: mimeType }), `audio.${ext}`);
+  const base = (env.OPENAI_BASE_URL || "https://api.openai.com").replace(/\/+$/, "");
+  const res = await fetch(`${base}/v1/audio/transcriptions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.OPENAI_API_KEY}` },
+    body: form,
+    signal: AbortSignal.timeout(clampInt(env.PROVIDER_TIMEOUT_MS, 10000, 600000, 300000)),
+  });
+  const json = await readJson(res);
+  if (!res.ok) {
+    const detail = json?.error?.message || json?._raw || res.statusText;
+    throw new ToolError(`OpenAI returned an error (${res.status}): ${String(detail).slice(0, 600)}`);
+  }
+  const text = typeof json?.text === "string" ? json.text.trim() : "";
+  if (!text) throw new ToolError("OpenAI returned no transcript (the recording may have no speech).");
+  return text;
+}
+
 // ---------------------------------------------------------------------------
 // Providers
 // ---------------------------------------------------------------------------
@@ -896,18 +1572,34 @@ async function runSpeechTool(args, state) {
  * (up to 55 days) and a one-shot call never refers back to it.
  */
 async function geminiSpeech(env, opts) {
-  const base = (env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-  const content = { type: "text", text: opts.text };
-  if (opts.style) content.annotations = [{ type: "speech_metadata", style: opts.style }];
+  const base = geminiBase(env);
+  let content;
+  let speechConfig;
+  if (opts.turns) {
+    // Dialogue: one text item per turn, tagged with its speaker; each speaker is mapped to a voice.
+    content = opts.turns.map((t) => ({
+      type: "text",
+      text: t.text,
+      annotations: [{ type: "speech_metadata", speaker: t.speaker, ...(t.style ? { style: t.style } : {}) }],
+    }));
+    // The array form is the one single-voice requests already use; the API reference also allows
+    // { speakers: [...] }, which the speech guide shows, but the array is the shape proven in production.
+    speechConfig = opts.speakers;
+  } else {
+    const item = { type: "text", text: opts.text };
+    if (opts.style) item.annotations = [{ type: "speech_metadata", style: opts.style }];
+    content = [item];
+    speechConfig = [{ voice: opts.voice }];
+  }
 
   const res = await fetch(`${base}/v1beta/interactions`, {
     method: "POST",
     headers: { "x-goog-api-key": env.GEMINI_API_KEY, "content-type": "application/json" },
     body: JSON.stringify({
       model: opts.model,
-      input: [{ type: "user_input", content: [content] }],
+      input: [{ type: "user_input", content }],
       response_format: { type: "audio" },
-      generation_config: { speech_config: [{ voice: opts.voice }] },
+      generation_config: { speech_config: speechConfig },
       store: false,
     }),
     signal: AbortSignal.timeout(clampInt(env.PROVIDER_TIMEOUT_MS, 10000, 600000, 300000)),
@@ -1204,9 +1896,9 @@ async function createUploadLink(state, args = {}) {
     "Upload the file from your code execution environment, for example:",
     `  curl -sS --fail-with-body -T "/mnt/user-data/uploads/<file>" "${uploadUrl}"`,
     "",
-    `Image id after upload: ${id}`,
-    `Then call edit_image with images: ["${id}"].`,
-    description ? `The image will be stored with this description: "${description}"` : "",
+    `Id after upload: ${id}`,
+    `Then, for an image, call edit_image with images: ["${id}"]; for audio or video, call transcribe_audio or analyze_media with source: "${id}".`,
+    description ? `The file will be stored with this description: "${description}"` : "",
   ]
     .filter((l) => l !== "")
     .join("\n");
@@ -1231,10 +1923,51 @@ async function handleUpload(request, env, url) {
   const description = d ? Buffer.from(d, "base64url").toString("utf8") : "";
   if (Number(expires) * 1000 < Date.now()) return fail(410, "This upload link has expired. Call create_upload_link again.");
   const used = await env.IMAGES.list({ prefix: `img/${id}.`, limit: 1 });
-  if (used.objects.length) return fail(409, "This upload link has already been used. Call create_upload_link again.");
+  if (used.objects.length || (await env.IMAGES.head(`media/${id}`))) {
+    return fail(409, "This upload link has already been used. Call create_upload_link again.");
+  }
 
-  const tooLarge = `Image too large (max ${MAX_INPUT_BYTES / 1048576} MB).`;
-  if (Number(request.headers.get("content-length") || 0) > MAX_INPUT_BYTES + 65536) return fail(413, tooLarge);
+  const imageTooLarge = `Image too large (max ${MAX_INPUT_BYTES / 1048576} MB).`;
+  const tooLarge = `File too large (images up to ${MAX_INPUT_BYTES / 1048576} MB, audio and video up to ${MAX_MEDIA_BYTES / 1048576} MB).`;
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > MAX_MEDIA_BYTES + 65536) return fail(413, tooLarge);
+
+  const meta = { tool: "upload", created: new Date().toISOString() };
+  if (description) meta.description = description;
+
+  // Audio and video are kept under media/<id> (no extension: the type is sniffed when the file is used) and
+  // never served back. Files over the image limit are streamed straight into R2 and checked afterwards.
+  const mediaCreated = (mimeType, size) => {
+    console.log(JSON.stringify({ event: "upload", bytes: size, mimeType }));
+    const tool = mimeType.startsWith("video/") ? "analyze_media" : "transcribe_audio";
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        id,
+        kind: mimeType.startsWith("video/") ? "video" : "audio",
+        mimeType,
+        bytes: size,
+        next: `Call ${tool} (or ${tool === "analyze_media" ? "transcribe_audio" : "analyze_media"}) with source: "${id}".`,
+      }) + "\n",
+      { status: 201, headers: { ...CORS_HEADERS, "content-type": "application/json" } },
+    );
+  };
+  const storeLarge = async (body, size) => {
+    if (size > MAX_MEDIA_BYTES) return fail(413, tooLarge);
+    const key = `media/${id}`;
+    try {
+      await env.IMAGES.put(key, body, { customMetadata: meta });
+    } catch (err) {
+      console.error("media upload failed", err?.message || err);
+      return fail(400, "The upload was incomplete (the body didn't match its content-length).");
+    }
+    const head = await env.IMAGES.get(key, { range: { offset: 0, length: 64 } });
+    const bytes = new Uint8Array(await head.arrayBuffer());
+    const mimeType = sniffMedia(bytes);
+    if (mimeType) return mediaCreated(mimeType, size);
+    await env.IMAGES.delete(key);
+    return sniffMime(bytes) ? fail(413, imageTooLarge) : fail(415, UNSUPPORTED_UPLOAD);
+  };
 
   let bytes;
   if ((request.headers.get("content-type") || "").toLowerCase().startsWith("multipart/form-data")) {
@@ -1246,23 +1979,31 @@ async function handleUpload(request, env, url) {
     }
     const file = [...form.values()].find((v) => typeof v !== "string");
     if (!file) return fail(400, "No file found in the form. Use curl -T <file> <url> or curl -F file=@<file> <url>.");
+    if (file.size > MAX_INPUT_BYTES) return storeLarge(file, file.size);
     bytes = new Uint8Array(await file.arrayBuffer());
+  } else if (declared > MAX_INPUT_BYTES) {
+    const fixed = new FixedLengthStream(declared);
+    request.body.pipeTo(fixed.writable).catch(() => {});
+    return storeLarge(fixed.readable, declared);
   } else {
     try {
       bytes = await readBounded(request, MAX_INPUT_BYTES);
     } catch (err) {
-      if (err instanceof ToolError) return fail(413, tooLarge);
+      if (err instanceof ToolError) return fail(413, `${tooLarge} Send a content-length header for files over ${MAX_INPUT_BYTES / 1048576} MB.`);
       throw err;
     }
   }
 
   if (bytes.length === 0) return fail(400, "The upload was empty.");
-  if (bytes.length > MAX_INPUT_BYTES) return fail(413, tooLarge);
+  if (bytes.length > MAX_INPUT_BYTES) return fail(413, imageTooLarge);
   const mimeType = sniffMime(bytes);
-  if (!mimeType || mimeType === "image/gif") return fail(415, "Unsupported image type (use PNG, JPEG or WebP).");
+  if (!mimeType || mimeType === "image/gif") {
+    const mediaType = sniffMedia(bytes);
+    if (!mediaType) return fail(415, UNSUPPORTED_UPLOAD);
+    await env.IMAGES.put(`media/${id}`, bytes, { customMetadata: meta });
+    return mediaCreated(mediaType, bytes.length);
+  }
 
-  const meta = { tool: "upload", created: new Date().toISOString() };
-  if (description) meta.description = description;
   const stored = await storeImage(env, url.origin, bytes, mimeType, meta, id);
   const dims = imageDimensions(bytes);
   console.log(JSON.stringify({ event: "upload", bytes: bytes.length, mimeType, dims }));
@@ -1345,8 +2086,8 @@ async function loadInputImages(env, origin, refs) {
 }
 
 /** Read a response body up to maxBytes; throws a ToolError (and stops downloading) when it is larger. */
-async function readBounded(res, maxBytes) {
-  const tooLarge = new ToolError(`Image too large (max ${maxBytes / 1048576} MB).`);
+async function readBounded(res, maxBytes, what = "Image") {
+  const tooLarge = new ToolError(`${what} too large (max ${maxBytes / 1048576} MB).`);
   if (Number(res.headers.get("content-length") || 0) > maxBytes) {
     await res.body?.cancel().catch(() => {});
     throw tooLarge;
@@ -1462,14 +2203,14 @@ async function listImages(state, args) {
   };
 }
 
-/** Delete images and audio older than RETENTION_DAYS, plus stale daily counters. Runs from the cron trigger. */
+/** Delete images, audio and uploaded media older than RETENTION_DAYS, plus stale daily counters. Runs from the cron trigger. */
 async function purgeOldImages(env) {
   const days = clampInt(env.RETENTION_DAYS, 0, 3650, 0);
   if (!env.IMAGES || days === 0) return { deleted: 0, skipped: true };
   const cutoff = Date.now() - days * 86_400_000;
   const usageCutoff = Date.now() - 2 * 86_400_000;
   let deleted = 0;
-  for (const prefix of ["img/", "audio/", "usage/"]) {
+  for (const prefix of ["img/", "audio/", "media/", "usage/"]) {
     let cursor;
     do {
       const page = await env.IMAGES.list({ prefix, limit: 1000, cursor });
@@ -1519,8 +2260,8 @@ function statusPage(env, url) {
     "",
     "Setup check",
     `  ${mark(!problem)} MCP_TOKEN       ${problem ? problem : "set"}`,
-    `  ${mark(!!env.OPENAI_API_KEY)} OPENAI_API_KEY  ${env.OPENAI_API_KEY ? "set (GPT Image 2.5 models available)" : "not set (OpenAI models disabled)"}`,
-    `  ${mark(!!env.GEMINI_API_KEY)} GEMINI_API_KEY  ${env.GEMINI_API_KEY ? "set (Nano Banana models and text to speech available)" : "not set (Google models and text to speech disabled)"}`,
+    `  ${mark(!!env.OPENAI_API_KEY)} OPENAI_API_KEY  ${env.OPENAI_API_KEY ? "set (GPT Image 2.5 models and GPT Transcribe available)" : "not set (OpenAI models disabled)"}`,
+    `  ${mark(!!env.GEMINI_API_KEY)} GEMINI_API_KEY  ${env.GEMINI_API_KEY ? "set (Nano Banana, text to speech, transcription and video/audio analysis available)" : "not set (Google models, text to speech and video/audio analysis disabled)"}`,
     `  ${mark(!!env.IMAGES)} R2 bucket       ${env.IMAGES ? "connected" : "missing IMAGES binding"}`,
     `  ${mark(true)} Retention       ${clampInt(env.RETENTION_DAYS, 0, 3650, 0) ? `images are deleted after ${clampInt(env.RETENTION_DAYS, 0, 3650, 0)} days` : "off (images are kept)"}`,
     "",
@@ -1673,6 +2414,79 @@ export function sniffMime(b) {
   if (b.length >= 12 && ascii(b, 0, 4) === "RIFF" && ascii(b, 8, 12) === "WEBP") return "image/webp";
   if (b.length >= 6 && ascii(b, 0, 3) === "GIF") return "image/gif";
   return null;
+}
+
+const UNSUPPORTED_UPLOAD =
+  "Unsupported file type. Images: PNG, JPEG or WebP. Audio and video: MP3, WAV, M4A, AAC, FLAC, OGG, Opus, AIFF, MP4, MOV, WebM, AVI, MPEG, FLV, WMV or 3GP.";
+
+/** Identify an audio or video file from its first bytes. Returns a MIME type from Gemini's supported list, or null. */
+export function sniffMedia(b) {
+  if (b.length < 12) return null;
+  const four = ascii(b, 0, 4);
+  if (four === "RIFF") {
+    const kind = ascii(b, 8, 12);
+    if (kind === "WAVE") return "audio/wav";
+    if (kind === "AVI ") return "video/avi";
+    return null;
+  }
+  if (four === "FORM" && (ascii(b, 8, 12) === "AIFF" || ascii(b, 8, 12) === "AIFC")) return "audio/aiff";
+  if (four === "fLaC") return "audio/flac";
+  if (four === "OggS") return "audio/ogg";
+  if (ascii(b, 4, 8) === "ftyp") {
+    const brand = ascii(b, 8, 12);
+    if (["M4A ", "M4B ", "M4P ", "F4A "].includes(brand)) return "audio/m4a";
+    if (brand === "qt  ") return "video/mov";
+    if (brand.startsWith("3g")) return "video/3gpp";
+    return "video/mp4";
+  }
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return "video/webm"; // WebM / Matroska
+  if (b[0] === 0x30 && b[1] === 0x26 && b[2] === 0xb2 && b[3] === 0x75) return "video/wmv"; // ASF
+  if (ascii(b, 0, 3) === "FLV") return "video/x-flv";
+  if (b[0] === 0 && b[1] === 0 && b[2] === 1 && (b[3] === 0xba || b[3] === 0xb3)) return "video/mpeg";
+  if (ascii(b, 0, 3) === "ID3") return "audio/mp3";
+  if (b[0] === 0xff && (b[1] & 0xf6) === 0xf0) return "audio/aac"; // ADTS
+  if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && ((b[1] >> 1) & 3) !== 0) return "audio/mp3"; // MPEG audio frame
+  return null;
+}
+
+/** Map a content-type header to a type from Gemini's supported list. */
+export function normalizeMediaMime(contentType) {
+  const t = String(contentType || "").split(";")[0].trim().toLowerCase();
+  const aliases = {
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+    "audio/vnd.wave": "audio/wav",
+    "audio/mpeg": "audio/mp3",
+    "audio/mpeg3": "audio/mp3",
+    "audio/x-mpeg-3": "audio/mp3",
+    "audio/mp4": "audio/m4a",
+    "audio/x-m4a": "audio/m4a",
+    "audio/aacp": "audio/aac",
+    "audio/x-aac": "audio/aac",
+    "audio/x-flac": "audio/flac",
+    "audio/x-aiff": "audio/aiff",
+    "video/quicktime": "video/mov",
+    "video/x-msvideo": "video/avi",
+    "video/x-ms-wmv": "video/wmv",
+    "video/mpg": "video/mpeg",
+  };
+  const supported = [
+    "audio/wav", "audio/mp3", "audio/aiff", "audio/aac", "audio/ogg", "audio/flac", "audio/m4a", "audio/opus", "audio/webm",
+    "video/mp4", "video/mpeg", "video/mov", "video/avi", "video/x-flv", "video/webm", "video/wmv", "video/3gpp",
+  ];
+  const n = aliases[t] || t;
+  return supported.includes(n) ? n : null;
+}
+
+function mediaMimeFromPath(path) {
+  const ext = /\.([a-z0-9]{2,4})$/i.exec(path)?.[1]?.toLowerCase();
+  const byExt = {
+    wav: "audio/wav", mp3: "audio/mp3", m4a: "audio/m4a", aac: "audio/aac", flac: "audio/flac", ogg: "audio/ogg",
+    oga: "audio/ogg", opus: "audio/opus", aif: "audio/aiff", aiff: "audio/aiff", weba: "audio/webm",
+    mp4: "video/mp4", m4v: "video/mp4", mov: "video/mov", webm: "video/webm", avi: "video/avi", mpg: "video/mpeg",
+    mpeg: "video/mpeg", flv: "video/x-flv", wmv: "video/wmv", "3gp": "video/3gpp",
+  };
+  return byExt[ext] || null;
 }
 
 /** Check for a RIFF/WAVE header and work out the length from the byte rate in its fmt chunk. */

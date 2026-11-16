@@ -7,18 +7,21 @@
 //   node scripts/check.mjs "<connector URL>" --upload photo.jpg [--describe "old family photo"]
 //   node scripts/check.mjs "<connector URL>" --list [--query logo]
 //   node scripts/check.mjs "<connector URL>" --speak "Hello there" [--voice Puck] [--style "cheerful"] [--model gemini-3.8-flash-lite-tts]
+//   node scripts/check.mjs "<connector URL>" --upload memo.m4a --transcribe            (or --transcribe <id | YouTube link | https link>)
+//   node scripts/check.mjs "<connector URL>" --analyze "https://youtu.be/<id>" --ask "Summarize this video"
 //
 // The second form makes real images (billed by OpenAI/Google) and prints their links.
 // The third uploads a local image through create_upload_link (free) and prints its id.
 // The fourth lists stored images, newest first.
 // The fifth makes real speech (billed by Google unless the key is on the free tier) and prints its link.
+// --transcribe and --analyze call transcribe_audio / analyze_media (billed); with --upload and no value they use the uploaded file.
 
 import { readFile } from "node:fs/promises";
 
 const [url, ...rest] = process.argv.slice(2);
 if (!url || !/^https?:\/\//.test(url)) {
   console.error(
-    'Usage: node scripts/check.mjs "<connector URL>" [--generate "<prompt>"] [--model <model>] [--count <n>] [--upload <file>] [--list] [--query <text>] [--speak "<text>"] [--voice <voice>] [--style <style>]',
+    'Usage: node scripts/check.mjs "<connector URL>" [--generate "<prompt>"] [--model <model>] [--count <n>] [--upload <file>] [--list] [--query <text>] [--speak "<text>"] [--voice <voice>] [--style <style>] [--transcribe [<source>]] [--analyze <source> --ask "<question>"]',
   );
   process.exit(2);
 }
@@ -66,6 +69,7 @@ try {
 
   const prompt = flag("--generate");
   const uploadFile = flag("--upload");
+  let uploadedId;
   if (uploadFile) {
     const link = await rpc("tools/call", { name: "create_upload_link", arguments: flag("--describe") ? { description: flag("--describe") } : {} });
     if (link.isError) throw new Error(`create_upload_link: ${link.content?.[0]?.text}`);
@@ -74,7 +78,9 @@ try {
     const text = await res.text();
     if (!res.ok) throw new Error(`upload: HTTP ${res.status} ${text.slice(0, 300)}`);
     const info = JSON.parse(text);
-    console.log(`✔ Uploaded ${uploadFile}: ${info.width}x${info.height} ${info.mimeType}\n  id:  ${id}\n  url: ${info.url}`);
+    uploadedId = id;
+    if (info.kind) console.log(`✔ Uploaded ${uploadFile}: ${info.kind}, ${info.mimeType}, ${(info.bytes / 1048576).toFixed(1)} MB\n  id:  ${id}`);
+    else console.log(`✔ Uploaded ${uploadFile}: ${info.width}x${info.height} ${info.mimeType}\n  id:  ${id}\n  url: ${info.url}`);
   }
   if (prompt) {
     const args = { prompt };
@@ -93,7 +99,7 @@ try {
       process.exit(1);
     }
     console.log(`✔ Done in ${Math.round((Date.now() - started) / 1000)} s\n${text}`);
-  } else if (!uploadFile && !rest.includes("--list") && !flag("--speak")) {
+  } else if (!uploadFile && !rest.includes("--list") && !flag("--speak") && !rest.includes("--transcribe") && !flag("--analyze")) {
     console.log("All good. Add --generate \"<prompt>\" to make a test image.");
   }
   if (flag("--speak")) {
@@ -105,6 +111,23 @@ try {
     const text = result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
     if (result.isError) {
       console.error(`✘ Speech failed: ${text}`);
+      process.exit(1);
+    }
+    console.log(`✔ Done in ${Math.round((Date.now() - started) / 1000)} s\n${text}`);
+  }
+  for (const [option, tool] of [["--transcribe", "transcribe_audio"], ["--analyze", "analyze_media"]]) {
+    if (!rest.includes(option)) continue;
+    const value = flag(option);
+    const source = value && !value.startsWith("--") ? value : uploadedId;
+    if (!source) throw new Error(`${option} needs a source (an id, YouTube link or https link), or --upload <file>.`);
+    const args = { source };
+    if (tool === "analyze_media") args.prompt = flag("--ask") || "Summarize this in a few sentences.";
+    console.log(`… running ${tool} (long recordings take a minute or more)`);
+    const started = Date.now();
+    const result = await rpc("tools/call", { name: tool, arguments: args });
+    const text = result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+    if (result.isError) {
+      console.error(`✘ ${tool} failed: ${text}`);
       process.exit(1);
     }
     console.log(`✔ Done in ${Math.round((Date.now() - started) / 1000)} s\n${text}`);

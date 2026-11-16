@@ -6,9 +6,15 @@ A small remote MCP server on **Cloudflare Workers** that gives Claude these tool
 
 - **`generate_image`**: creates a new image from a description.
 - **`edit_image`**: changes earlier images or combines several reference images.
-- **`create_upload_link`**: lets Claude upload an image you attached in the chat so it can edit or restore it.
+- **`create_upload_link`**: lets Claude upload an image, recording or video you attached in the chat so it can edit,
+  restore, transcribe or watch it.
 - **`list_images`**: finds earlier images by date or prompt, so you can say "edit the logo from yesterday".
-- **`text_to_speech`**: reads text aloud and gives you a link to the audio file (needs a Gemini API key).
+- **`text_to_speech`**: reads text aloud, with one voice or as a two-voice dialogue, and gives you a link to the audio
+  file (needs a Gemini API key).
+- **`transcribe_audio`**: writes down what is said in a voice memo, meeting, interview or video, with speaker labels
+  and timestamps. It can also translate, clean up or summarize. Claude can't listen to audio itself.
+- **`analyze_media`**: watches a video or listens to a recording and answers questions about it: "summarize this
+  YouTube video", "what does the chef add at 3:20?". Claude can't watch video itself (needs a Gemini API key).
 
 It works with **OpenAI GPT Image 2.5** (Flare, Sunburst) and **Google Nano Banana** (2.1 and 2). Images are saved
 in Cloudflare R2, and each one gets its own link. Claude also gets a copy of the image so it can look
@@ -24,8 +30,8 @@ Desktop.
 | | |
 |---|---|
 | Cloudflare account (free) | Workers free plan is enough to start. R2 asks for a card or PayPal once to activate, but the free tier (10 GB) costs nothing. |
-| OpenAI API key | For the GPT Image 2.5 models. It's billed per image, separately from ChatGPT Plus. OpenAI may ask you to verify your organization before GPT Image models work. |
-| Gemini API key | For the Nano Banana models and text to speech (from Google AI Studio). Optional: you can use just one provider, but text to speech needs this key. |
+| OpenAI API key | For the GPT Image 2.5 models and plain transcription. It's billed per image, separately from ChatGPT Plus. OpenAI may ask you to verify your organization before GPT Image models work. |
+| Gemini API key | For the Nano Banana models, text to speech, transcription with speaker labels, and video/audio questions (from Google AI Studio). Optional: you can use just one provider, but text to speech and `analyze_media` need this key. |
 | A GitHub account | Only for the Deploy button (option A). |
 | A computer with Node.js 18+ | Only if you deploy from the command line (option B). |
 
@@ -187,6 +193,43 @@ you can play or download.
 WAV files are about 2.9 MB per minute. To test it from a computer:
 `node scripts/check.mjs "<connector URL>" --speak "Hello there"`
 
+**Two voices.** Ask for example "Make a short podcast intro where Sam and Alex introduce today's topic." Claude
+passes `dialogue`, a list of turns with a speaker name and text (each turn can have its own `style`), plus
+`speakers` to choose a voice per name. Speakers you don't give a voice get `Kore` and `Puck`. Gemini allows two
+speakers per call, and the 5,000-character limit covers all turns together.
+
+### Transcribing recordings and watching videos
+
+Attach a voice memo or video, or paste a YouTube link, and ask, for example:
+
+- "Transcribe this meeting and list the action items at the end."
+- "Translate this Urdu voice note into English."
+- "Summarize this YouTube video in five bullet points with timestamps."
+- "What does she say about pricing between 12:00 and 15:00?"
+
+Claude calls `transcribe_audio` when you want the spoken words, and `analyze_media` for any other question.
+Both take:
+
+- `source`: a YouTube link (public videos only), an id from `create_upload_link` for a file you attached, or a
+  public `https` link to an audio or video file.
+- `start` / `end` (optional): only use part of the file, e.g. `"12:00"` to `"15:00"`.
+- `model`: `gemini-4-hydrogen` (default, fast and cheap) or `gemini-4-argon` (better on long or hard recordings).
+  `transcribe_audio` also offers OpenAI's `gpt-transcribe`. It gives a plain transcript without speaker labels or
+  timestamps, takes files up to 25 MB, and is the default when only the OpenAI key is set.
+
+`transcribe_audio` also takes `speakers` and `timestamps` (both on by default), `language` (a hint, e.g. `"Urdu"`),
+and `instructions` for anything else ("translate into English", "remove filler words", names to spell right).
+
+Attached files are uploaded the same way as images: Claude calls `create_upload_link` and runs `curl` from its code
+sandbox. Audio and video can be up to 100 MB (MP3, WAV, M4A, AAC, FLAC, OGG, Opus, AIFF, MP4, MOV, WebM, AVI,
+MPEG, FLV, WMV or 3GP). Uploaded recordings are kept privately in R2 and never get a public link. For Gemini, the
+Worker streams the file to Google's Files API and deletes it there as soon as the answer is back. Very long
+transcripts can run past the model's output limit. If that happens, the result says so, and Claude can carry on
+with `start`/`end`.
+
+To test from a computer: `node scripts/check.mjs "<connector URL>" --upload memo.m4a --transcribe`, or
+`node scripts/check.mjs "<connector URL>" --analyze "https://youtu.be/<id>" --ask "Summarize this"`.
+
 ## Settings
 
 Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
@@ -195,8 +238,8 @@ Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
 |---|---|---|
 | `DEFAULT_MODEL` | `gpt-image-2.5-flare` | The model used when you don't name one |
 | `DEFAULT_QUALITY` | `auto` | The default OpenAI quality (`medium` if the value is unset or invalid) |
-| `DAILY_LIMIT` | `100` | The most images and audio clips per day (UTC); `0` turns the limit off |
-| `RETENTION_DAYS` | `14` | Images and audio older than this are deleted by a daily job (03:23 UTC); `0` keeps them forever |
+| `DAILY_LIMIT` | `100` | The most images, audio clips, transcriptions and analyses per day (UTC); `0` turns the limit off |
+| `RETENTION_DAYS` | `14` | Images, audio and uploaded files older than this are deleted by a daily job (03:23 UTC); `0` keeps them forever |
 | `PREVIEW_MAX_BYTES` | `1500000` | Total size of the image copies sent to Claude per call; bigger results are sent as links only |
 | `PREVIEW_TO_CLAUDE` | `true` | `false` means Claude never gets a copy of the image, which saves tokens |
 | `ALLOWED_ORIGINS` | — | Extra browser origins allowed to call `/mcp` (claude.ai and localhost are always allowed) |
@@ -209,6 +252,9 @@ Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
   December 31, 2026 and about $0.027 after that; Flash-Lite is about $0.009, then $0.018. A key from a Google project
   with no billing uses the free tier: it costs nothing and has lower limits, but Google may use what you send to
   improve its products, so use a paid key for private text.
+- **Transcription and video questions** are billed by the provider per token of audio or video (Gemini counts about
+  32 tokens per second of audio) or, for `gpt-transcribe`, per minute. The same free-tier caveat applies to private
+  recordings. YouTube links are free of upload costs. On Google's free tier they're limited to 8 hours of video a day.
 - **Cloudflare Workers Free** allows 100,000 requests a day and **10 ms of CPU per request**. Waiting for OpenAI or
   Google doesn't count toward that, and 1K images fit easily. Large 2K/4K outputs, especially Nano Banana PNGs, can
   go over it. If a call fails with *"Worker exceeded CPU time limit"* (error 1102), switch to **Workers Paid**
@@ -224,6 +270,8 @@ Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
   dashboard (**Settings → Variables and Secrets**) or run `npx wrangler secret put MCP_TOKEN`, then remove the
   connector and add it back with the new URL.
 - Image and audio links aren't password-protected, but they contain a random 128-bit id, so nobody can guess them.
+- Uploaded recordings and videos are never served back. Only the tools can read them, with your token. They're sent
+  to Google or OpenAI only for the call you ask for, and Google's copy is deleted right after.
 - API keys stay in Cloudflare secrets. Claude, the browser and the phone never see them.
 
 ## Troubleshooting

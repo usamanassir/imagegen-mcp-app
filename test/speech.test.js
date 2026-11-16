@@ -55,8 +55,8 @@ describe("text_to_speech", () => {
   });
 
   it.each([
-    [{}, "'text' must be a non-empty string"],
-    [{ text: "   " }, "'text' must be a non-empty string"],
+    [{}, "'text' (or 'dialogue') must be a non-empty string"],
+    [{ text: "   " }, "'text' (or 'dialogue') must be a non-empty string"],
     [{ text: "x".repeat(5001) }, "'text' is too long"],
     [{ text: "x", style: "y".repeat(501) }, "'style' is too long"],
     [{ text: "x", voice: "Nobody" }, "Unknown voice 'Nobody'"],
@@ -93,7 +93,7 @@ describe("text_to_speech", () => {
     expect((await call("text_to_speech", { text: "two" }, limited)).isError).toBeUndefined();
     const r = await call("text_to_speech", { text: "three" }, limited);
     expect(r.isError).toBe(true);
-    expect(textOf(r)).toContain("Daily limit of 2 images and audio clips reached");
+    expect(textOf(r)).toContain("Daily limit of 2 images, audio clips and analyses reached");
   });
 
   it("isn't included in list_images", async () => {

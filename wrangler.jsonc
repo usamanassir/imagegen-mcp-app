@@ -13,13 +13,14 @@
 
   // Secrets are NOT set here. Set them with `npx wrangler secret put <NAME>`:
   //   MCP_TOKEN       long random string; it goes into your connector URL
-  //   OPENAI_API_KEY  for gpt-image-2.5-flare / gpt-image-2.5-sunburst
-  //   GEMINI_API_KEY  for gemini-nano-banana-2.1 / gemini-3.1-flash-image
+  //   OPENAI_API_KEY  for gpt-image-2.5-flare / gpt-image-2.5-sunburst and gpt-transcribe
+  //   GEMINI_API_KEY  for gemini-nano-banana-2.1 / gemini-3.1-flash-image, text to speech,
+  //                   transcribe_audio and analyze_media (gemini-4-hydrogen / gemini-4-argon)
   "vars": {
     "DEFAULT_MODEL": "gpt-image-2.5-flare",
     "DEFAULT_QUALITY": "auto",
     "DAILY_LIMIT": "100",
-    // Images older than this many days are deleted by the daily cron below. "0" keeps them forever.
+    // Images, audio and uploaded files older than this many days are deleted by the daily cron below. "0" keeps them forever.
     "RETENTION_DAYS": "14"
   },
 

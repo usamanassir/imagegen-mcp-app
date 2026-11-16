@@ -8,7 +8,7 @@
 | `POST` | `/mcp` | `Authorization: Bearer <MCP_TOKEN>` | Same, for clients that can set headers |
 | `GET`, `HEAD` | `/img/<id>.<png\|jpg\|webp\|gif>` | none | Serve a stored image. `?download=1` sets `Content-Disposition: attachment` |
 | `GET`, `HEAD` | `/audio/<id>.wav` | none | Serve stored speech. Supports single byte ranges (`206`, `416`). `?download=1` sets `Content-Disposition: attachment` |
-| `PUT`, `POST` | `/upload/<id>.<expires>.<sig>[?d=…]` | signed link | Store one image for a link made by `create_upload_link` |
+| `PUT`, `POST` | `/upload/<id>.<expires>.<sig>[?d=…]` | signed link | Store one image, recording or video for a link made by `create_upload_link`. Audio and video go to `media/<id>` and are never served |
 | `GET` | `/` | none | Plain-text setup check (never prints secret values) |
 | `OPTIONS` | any | none | CORS preflight (204) |
 
@@ -35,15 +35,15 @@ Responses are JSON.
 
 | Status | Meaning |
 |---|---|
-| `201` | Stored. Body: `{ ok, id, url, mimeType, bytes, width, height, next }` |
-| `400` | Empty body, or no file in the multipart form |
+| `201` | Stored. Image: `{ ok, id, url, mimeType, bytes, width, height, next }`. Audio/video: `{ ok, id, kind: "audio"\|"video", mimeType, bytes, next }` (no `url`) |
+| `400` | Empty body, no file in the multipart form, or a body shorter than its `content-length` |
 | `403` | Signature does not match (tampered id, expiry or description) |
 | `404` | Malformed link or `d` parameter |
 | `405` | Method other than PUT/POST |
 | `409` | Link already used |
 | `410` | Link expired (10 minutes) |
-| `413` | More than 20 MB |
-| `415` | Not PNG, JPEG or WebP |
+| `413` | Image over 20 MB, audio/video over 100 MB, or over 20 MB without a `content-length` header |
+| `415` | Not PNG, JPEG, WebP, or one of the audio/video containers listed under `create_upload_link` |
 | `500` | Server not configured (`MCP_TOKEN` or bucket missing) |
 
 ## Tools
@@ -98,9 +98,14 @@ that fits the `PREVIEW_MAX_BYTES` budget.
 
 ### `create_upload_link`
 
-Arguments: `description` (optional, ≤ 200 bytes; stored with the image, searchable).
+Arguments: `description` (optional, ≤ 200 bytes; stored with the file; searchable for images, and shown as the
+source label by `transcribe_audio` / `analyze_media`).
 
-Result text: the link, a ready-made `curl -T` command, the future image id and the next step.
+One link takes any supported file; the type is sniffed from the bytes. Images: PNG, JPEG, WebP (≤ 20 MB). Audio
+and video (≤ 100 MB): WAV, MP3, M4A, AAC (ADTS), FLAC, OGG/Opus, AIFF, MP4, MOV, 3GP, WebM/Matroska, AVI, MPEG,
+FLV, WMV/ASF.
+
+Result text: the link, a ready-made `curl -T` command, the future id and the next step.
 `structuredContent`: `{ uploadUrl, id, expiresAt, description }`.
 
 ### `list_images`
@@ -130,10 +135,15 @@ Only listed when `GEMINI_API_KEY` is set.
 
 | Argument | Values | Default | Notes |
 |---|---|---|---|
-| `text` | string, 1–5,000 characters | required | Read verbatim. May contain inline tags such as `<short pause>` |
-| `voice` | one of 30 prebuilt voices | `Kore` | |
-| `style` | string, ≤ 500 characters | — | Delivery direction for the whole text; not spoken |
+| `text` | string, 1–5,000 characters | required unless `dialogue` | Read verbatim. May contain inline tags such as `<short pause>` |
+| `voice` | one of 30 prebuilt voices | `Kore` | Single speaker only |
+| `style` | string, ≤ 500 characters | — | Delivery direction; not spoken. With `dialogue`, the default for turns without their own `style` |
+| `dialogue` | 1–200 `{ speaker, text, style? }` | — | Instead of `text`. At most 2 distinct speakers; 5,000 characters over all turns |
+| `speakers` | 1–2 `{ name, voice }` | `Kore`, then `Puck` | With `dialogue` only. Each `name` must appear in `dialogue`; unnamed speakers get the first default voice not already taken |
 | `model` | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts` | `gemini-3.8-flash-tts` | |
+
+A dialogue is sent as one Interactions `text` item per turn with a `speech_metadata` annotation
+`{ speaker, style? }`, and `generation_config.speech_config = [{ speaker, voice }, …]`.
 
 `content`: one text block with the link, id, length and size. Audio is not attached as a content block.
 
@@ -143,7 +153,44 @@ Only listed when `GEMINI_API_KEY` is set.
 {
   "url": "https://…/audio/<id>.wav", "id": "<id>", "model": "gemini-3.8-flash-tts",
   "modelLabel": "Gemini 3.8 Flash TTS", "voice": "Kore", "mimeType": "audio/wav",
-  "bytes": 48044, "seconds": 1      // seconds is null if the WAV header has no byte rate
+  "bytes": 48044, "seconds": 1,     // seconds is null if the WAV header has no byte rate
+  "speakers": [ { "name": "Sam", "voice": "Kore" } ]   // dialogue only; voice is then "Sam: Kore, Alex: Puck"
+}
+```
+
+### `transcribe_audio` and `analyze_media`
+
+`transcribe_audio` is listed when either key is set; `analyze_media` only with `GEMINI_API_KEY`.
+
+| Argument | Tools | Values | Default | Notes |
+|---|---|---|---|---|
+| `source` | both | uploaded id, YouTube link, or public `http(s)` link | required | Links to this server's `/audio/<id>.wav` (speech) work too; images are refused |
+| `prompt` | `analyze_media` | string, ≤ 4,000 characters | required | The question or task |
+| `start`, `end` | both | `"90"`, `"90s"`, `"1:30"`, `"1:02:03"` | — | Video: sent as `processing: { type: "static", start_offset, end_offset }`. Audio: added to the prompt |
+| `speakers` | `transcribe_audio` | boolean | `true` | Gemini only |
+| `timestamps` | `transcribe_audio` | boolean | `true` | Gemini only; `[MM:SS]` per paragraph |
+| `language` | `transcribe_audio` | string, ≤ 50 characters | — | Gemini only; a hint |
+| `instructions` | `transcribe_audio` | string, ≤ 4,000 characters | — | Gemini only; appended to the transcription prompt and given priority |
+| `model` | both | `gemini-4-hydrogen`, `gemini-4-argon`, `gpt-transcribe` (transcribe only) | first available | Only models whose key is set are listed |
+
+Gemini: YouTube links go in as `{ type: "video", uri }`. Files are uploaded to the Files API (resumable, streamed
+from R2 or the remote host), polled until `ACTIVE` (every `MEDIA_POLL_MS`, up to `MEDIA_PROCESS_TIMEOUT_MS`),
+referenced as `{ type: "audio"|"video", uri, mime_type }`, and deleted after the call. The text comes from
+`/v1beta/interactions` with `store: false`.
+
+OpenAI: the file (≤ 25 MB) is posted to `/v1/audio/transcriptions` with a matching extension. AAC, AIFF, Opus,
+AVI, FLV and WMV are refused, so use a Gemini model for those.
+
+Each successful call counts 1 toward `DAILY_LIMIT`. `content`: one text block, a header line
+(`Transcript for <source> · <model>:` or `Answer for …`) followed by the text. `structuredContent`:
+
+```jsonc
+{
+  "tool": "transcribe_audio", "model": "gemini-4-hydrogen", "modelLabel": "Gemini 4 Hydrogen",
+  "source": { "type": "r2|youtube|remote", "id": "<id>|null", "url": "…|null", "mimeType": "audio/mp3|null", "bytes": 123|null },
+  "start": 90|null, "end": 120|null,       // seconds
+  "incomplete": false,                      // true when Google stopped at its output limit
+  "text": "…"
 }
 ```
 
@@ -167,12 +214,14 @@ Vars (`wrangler.jsonc` → `vars`):
 |---|---|---|
 | `DEFAULT_MODEL` | `gpt-image-2.5-flare` | any available model id |
 | `DEFAULT_QUALITY` | `auto` | quality enum; invalid → `medium` |
-| `DAILY_LIMIT` | `100` | 0 (off) – 1,000,000 images and audio clips per UTC day |
+| `DAILY_LIMIT` | `100` | 0 (off) – 1,000,000 images, audio clips, transcriptions and analyses per UTC day |
 | `RETENTION_DAYS` | `14` | 0 (keep) – 3650 |
 | `PREVIEW_MAX_BYTES` | `1500000` | 0 – 4,500,000 total preview bytes per call |
 | `PREVIEW_TO_CLAUDE` | `true` | `false` sends links only |
 | `KEEPALIVE_MS` | `10000` | 1,000 – 60,000 ms between SSE keep-alives |
 | `PROVIDER_TIMEOUT_MS` | `300000` | 10,000 – 600,000 ms |
+| `MEDIA_POLL_MS` | `2000` | 0 – 60,000 ms between checks while Google processes an uploaded video |
+| `MEDIA_PROCESS_TIMEOUT_MS` | `300000` | 1,000 – 900,000 ms to wait for that processing |
 | `ALLOWED_ORIGINS` | — | comma-separated origins, or `*` |
 | `OPENAI_BASE_URL`, `GEMINI_BASE_URL` | provider defaults | for proxies and tests |
 
