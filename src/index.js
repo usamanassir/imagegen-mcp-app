@@ -31,31 +31,43 @@ const UI_MIME = "text/html;profile=mcp-app";
 const UI_EXTENSION = "io.modelcontextprotocol/ui";
 
 // Models the tools offer. A model only shows up if its provider's API key is set.
-// To add another model from the same providers, add a line here.
+// To add another model from the same providers, add a line here. Capability flags:
+//   svg      can return an SVG (format: "svg")
+//   mask     edit_image takes a mask (white = area to change)
+//   cutout   remove_background uses it
+//   upscale  upscale_image uses it
 const MODELS = {
   "gpt-image-2.6-flare": {
     provider: "openai",
     label: "OpenAI GPT Image 2.6 Flare",
-    note: "fast, high quality, excellent text rendering; good default",
+    note: "fast, high quality, excellent text rendering; good default; can make SVG",
+    svg: true,
   },
   "gpt-image-2.6-sunburst": {
     provider: "openai",
     label: "OpenAI GPT Image 2.6 Sunburst",
-    note: "slower; best fidelity and the most precise edits",
+    note: "slower; best fidelity and the most precise edits; can make SVG",
+    svg: true,
   },
   "gemini-nano-banana-3": {
     provider: "google",
     label: "Google Nano Banana 3",
-    note: "strong at editing and at combining several reference images; can make transparent backgrounds",
+    note: "strong at editing and at combining several reference images; transparent backgrounds, layered SVG, mask edits",
+    svg: true,
+    mask: true,
+    cutout: true,
+    upscale: true,
   },
 };
 
 // Ratios accepted by both the OpenAI and the Gemini image APIs.
 const ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"];
 const RESOLUTIONS = ["1K", "2K", "4K"];
+const UPSCALE_RESOLUTIONS = ["2K", "4K"];
 const QUALITIES = ["low", "medium", "high", "xhigh", "max", "auto"];
-const FORMATS = ["jpeg", "png", "webp"];
+const FORMATS = ["jpeg", "png", "webp", "svg"];
 const BACKGROUNDS = ["auto", "transparent", "opaque"];
+const IMAGE_TOOLS = ["generate_image", "edit_image", "remove_background", "upscale_image"];
 
 // Speech models and voices for text_to_speech (Gemini only; the tool is hidden without GEMINI_API_KEY).
 const TTS_MODELS = {
@@ -122,6 +134,8 @@ const INSTRUCTIONS = [
   "Image generation, speech and audio/video understanding tools.",
   "Use generate_image when the user wants a new picture (photo, illustration, logo, poster, icon, mockup art).",
   "Use edit_image to change or remix an image: pass the URL of an image returned earlier (or a public image URL).",
+  "Use remove_background for a cut-out of the subject on a transparent background, and upscale_image to enlarge an image",
+  "without changing it (when these tools are listed). Use format 'svg' for logos and icons that must scale or be edited as vectors.",
   "Set count (2-4) when the user wants several variations of one prompt; use prompts (up to 4) when they want different versions, e.g. three styles.",
   "If the user attached an image in the chat (e.g. to restore, fix or edit it), you can't pass the attachment directly:",
   "call create_upload_link, upload the file with the curl command it returns from your code execution environment,",
@@ -375,7 +389,7 @@ async function handleRequest(method, params, state) {
       if (name === "transcribe_audio" || name === "analyze_media") {
         return { result: await runMediaTool(name, params.arguments || {}, state) };
       }
-      if (name !== "generate_image" && name !== "edit_image") {
+      if (!IMAGE_TOOLS.includes(name)) {
         throw new RpcError(-32602, `Unknown tool: ${name}`);
       }
       return { result: await runImageTool(name, params.arguments || {}, state) };
@@ -445,6 +459,16 @@ function defaultQuality(env) {
   return QUALITIES.includes(env.DEFAULT_QUALITY) ? env.DEFAULT_QUALITY : "medium";
 }
 
+/** First model with a capability flag whose provider key is set, or undefined. */
+function capableModel(env, flag) {
+  const keyed = (id) => (MODELS[id].provider === "openai" ? env.OPENAI_API_KEY : env.GEMINI_API_KEY);
+  return Object.keys(MODELS).find((id) => MODELS[id][flag] && keyed(id));
+}
+
+function svgModels(models) {
+  return models.filter((id) => MODELS[id].svg).join(", ") || "none available";
+}
+
 /** Models to recommend for faithful edits, limited to the ones whose provider key is set. */
 function bestEditModels(models) {
   const picks = ["gemini-nano-banana-3", "gpt-image-2.6-sunburst"].filter((m) => models.includes(m));
@@ -454,6 +478,9 @@ function bestEditModels(models) {
 function toolDefinitions(env, ui) {
   const models = availableModels(env);
   const modelHelp = models.map((id) => `${id}: ${MODELS[id].label} (${MODELS[id].note})`).join("; ");
+  const maskModels = models.filter((id) => MODELS[id].mask).join(", ");
+  const cutout = capableModel(env, "cutout");
+  const upscale = capableModel(env, "upscale");
   const common = {
     model: {
       type: "string",
@@ -477,12 +504,15 @@ function toolDefinitions(env, ui) {
       type: "string",
       enum: FORMATS,
       default: "jpeg",
-      description: "OpenAI models only. Output file format; png or webp keep transparency.",
+      description:
+        "Output file format. jpeg, png and webp apply to OpenAI models (png or webp keep transparency; Google picks png or jpeg itself). " +
+        `svg gives an editable vector file, best for logos, icons and flat illustrations; models: ${svgModels(models)}. ` +
+        "With svg, count must be 1 (use prompts for several versions).",
     },
     background: {
       type: "string",
       enum: BACKGROUNDS,
-      description: "OpenAI models and gemini-nano-banana-3. 'transparent' needs png or webp on OpenAI and is not supported by every model.",
+      description: "'transparent' for a see-through background (logos, stickers); needs png or webp on OpenAI.",
     },
     count: {
       type: "integer",
@@ -557,6 +587,13 @@ function toolDefinitions(env, ui) {
             enum: ASPECT_RATIOS,
             description: "Optional. Leave out to keep the first image's shape.",
           },
+          mask: {
+            type: "string",
+            description:
+              `Optional, ${maskModels || "only some models"} only. Id or URL of a black-and-white PNG the same size as the first ` +
+              "image: white marks the area to change, black is kept pixel for pixel. Make it with code (e.g. Python PIL) and upload " +
+              "it with create_upload_link. Without a mask the model decides what to change from the prompt.",
+          },
           ...common,
         },
         required: ["images"],
@@ -565,6 +602,67 @@ function toolDefinitions(env, ui) {
       annotations: { title: "Edit image", ...annotations },
       ...meta,
     },
+    ...(cutout
+      ? [
+          {
+            name: "remove_background",
+            title: "Remove background",
+            description:
+              "Cut the subject out of an image onto a transparent background (PNG), e.g. a product photo, portrait or logo. " +
+              "Pass an image id or URL (upload chat attachments with create_upload_link first). Set 'keep' to say what to keep " +
+              `when there are several things in the picture. Uses ${MODELS[cutout].label}. Returns a new image link.`,
+            inputSchema: {
+              type: "object",
+              properties: {
+                image: { type: "string", description: "The image to cut out (id or URL)." },
+                keep: {
+                  type: "string",
+                  maxLength: 500,
+                  description: "Optional. What to keep, e.g. 'the dog', 'both people', 'the bottle and its shadow'. Default: the main subject.",
+                },
+                resolution: {
+                  type: "string",
+                  enum: RESOLUTIONS,
+                  description: "Optional. Output size class; by default the one closest to the input image.",
+                },
+              },
+              required: ["image"],
+              additionalProperties: false,
+            },
+            annotations: { title: "Remove background", ...annotations },
+            ...meta,
+          },
+        ]
+      : []),
+    ...(upscale
+      ? [
+          {
+            name: "upscale_image",
+            title: "Upscale image",
+            description:
+              "Enlarge images to 2K or 4K without changing what they show, e.g. a small or old photo before printing. Returns one " +
+              `new image per input, in order. Uses ${MODELS[upscale].label}. For fixing scratches, faded colors or blur, use ` +
+              "edit_image first, then upscale the result.",
+            inputSchema: {
+              type: "object",
+              properties: {
+                images: {
+                  type: "array",
+                  items: { type: "string" },
+                  minItems: 1,
+                  maxItems: MAX_COUNT,
+                  description: "Images to enlarge (ids or URLs). Each one is billed as a separate image.",
+                },
+                resolution: { type: "string", enum: UPSCALE_RESOLUTIONS, default: "2K", description: "Target size class." },
+              },
+              required: ["images"],
+              additionalProperties: false,
+            },
+            annotations: { title: "Upscale image", ...annotations },
+            ...meta,
+          },
+        ]
+      : []),
     {
       name: "create_upload_link",
       title: "Create upload link",
@@ -800,8 +898,58 @@ function speechToolDefinition(annotations) {
   };
 }
 
+/** Arguments of remove_background and upscale_image, as options for the shared image pipeline. */
+function normalizeToolArgs(tool, args, env) {
+  const flag = tool === "remove_background" ? "cutout" : "upscale";
+  const model = capableModel(env, flag);
+  if (!model) throw new ToolError(`${tool} needs GEMINI_API_KEY on the server (it uses Nano Banana 3).`);
+  const base = { model, provider: MODELS[model].provider, quality: defaultQuality(env), format: "png", count: 1 };
+  const ref = (v, name) => {
+    if (typeof v !== "string" || !v.trim()) throw new ToolError(`'${name}' must be an image id or URL.`);
+    return v.trim();
+  };
+
+  if (tool === "remove_background") {
+    let keep = "the main subject";
+    if (args.keep !== undefined) {
+      if (typeof args.keep !== "string" || !args.keep.trim()) throw new ToolError("'keep' must be a non-empty string.");
+      if (args.keep.length > 500) throw new ToolError("'keep' is too long (max 500 characters).");
+      keep = args.keep.trim();
+    }
+    if (args.resolution !== undefined && !RESOLUTIONS.includes(args.resolution)) {
+      throw new ToolError(`Invalid resolution '${args.resolution}'. Allowed: ${RESOLUTIONS.join(", ")}.`);
+    }
+    const prompt =
+      `Cut out ${keep} onto a fully transparent background. Keep it exactly as it is (same pixels, edges, colors and position) ` +
+      "and remove everything else.";
+    return { ...base, prompts: [prompt], images: [ref(args.image, "image")], background: "transparent", resolution: args.resolution, total: 1 };
+  }
+
+  if (!Array.isArray(args.images) || !args.images.length) throw new ToolError("'images' must list at least one image id or URL.");
+  if (args.images.length > MAX_COUNT) throw new ToolError(`At most ${MAX_COUNT} images per call.`);
+  const resolution = args.resolution ?? "2K";
+  if (!UPSCALE_RESOLUTIONS.includes(resolution)) {
+    throw new ToolError(`Invalid resolution '${resolution}'. Allowed: ${UPSCALE_RESOLUTIONS.join(", ")}.`);
+  }
+  return {
+    ...base,
+    prompts: ["Upscale these images without changing their content."],
+    images: args.images.map((v, i) => ref(v, `images[${i}]`)),
+    task: "UPSCALE",
+    resolution,
+    total: args.images.length,
+  };
+}
+
+/** Pick 1K/2K/4K to match an input image's longest edge. */
+function resolutionFor(dims) {
+  const longest = dims ? Math.max(dims.width, dims.height) : 0;
+  return longest > 2560 ? "4K" : longest > 1280 ? "2K" : "1K";
+}
+
 function normalizeArgs(tool, args, env) {
   if (!args || typeof args !== "object") throw new ToolError("Arguments must be an object.");
+  if (tool === "remove_background" || tool === "upscale_image") return normalizeToolArgs(tool, args, env);
   const clean = (p, name) => {
     const s = typeof p === "string" ? p.trim() : "";
     if (!s) throw new ToolError(`'${name}' must be a non-empty string.`);
@@ -852,6 +1000,11 @@ function normalizeArgs(tool, args, env) {
       throw new ToolError(`${prompts.length} prompts × count ${n} = ${opts.total} images; at most ${MAX_COUNT} per call.`);
     }
   }
+  if (opts.format === "svg") {
+    if (!MODELS[model].svg) throw new ToolError(`${model} can't make SVG. Use one of: ${svgModels(models)}.`);
+    if (opts.count > 1) throw new ToolError("With format 'svg', count must be 1; pass 'prompts' for several versions.");
+    if (opts.provider === "google") opts.task = "SVG_LAYERING";
+  }
 
   if (tool === "edit_image") {
     if (!Array.isArray(args.images) || args.images.length === 0) {
@@ -859,6 +1012,15 @@ function normalizeArgs(tool, args, env) {
     }
     if (args.images.length > MAX_INPUT_IMAGES) throw new ToolError(`At most ${MAX_INPUT_IMAGES} images.`);
     opts.images = args.images.map((s) => String(s));
+    if (args.mask !== undefined) {
+      if (typeof args.mask !== "string" || !args.mask.trim()) throw new ToolError("'mask' must be an image id or URL.");
+      if (!MODELS[model].mask) {
+        const ok = models.filter((id) => MODELS[id].mask);
+        throw new ToolError(`${model} doesn't take a mask.${ok.length ? ` Use ${ok.join(" or ")}.` : ""}`);
+      }
+      if (opts.format === "svg") throw new ToolError("A mask edit can't return SVG; leave out format or use png.");
+      opts.mask = args.mask.trim();
+    }
   }
   return opts;
 }
@@ -874,7 +1036,18 @@ async function runImageTool(tool, args, state) {
     if (!env.IMAGES) throw new ToolError("R2 bucket binding IMAGES is missing (see wrangler.jsonc).");
 
     const usage = await checkDailyLimit(env, opts.total);
-    const inputs = tool === "edit_image" ? await loadInputImages(env, origin, opts.images) : [];
+    const inputs = opts.images.length ? await loadInputImages(env, origin, opts.images) : [];
+    if (opts.mask) {
+      const [mask] = await loadInputImages(env, origin, [opts.mask]);
+      if (mask.mimeType !== "image/png") throw new ToolError("The mask must be a PNG (white = area to change, black = keep).");
+      const a = inputs[0].dims;
+      const b = mask.dims;
+      if (a && b && (a.width !== b.width || a.height !== b.height)) {
+        throw new ToolError(`The mask is ${b.width}x${b.height} but the image is ${a.width}x${a.height}; they must be the same size.`);
+      }
+      opts.maskInput = mask;
+    }
+    if (!opts.resolution) opts.resolution = resolutionFor(inputs[0]?.dims);
 
     // First input image decides the shape of an edit when no aspect ratio was given.
     let sizeHint = null;
@@ -909,14 +1082,22 @@ async function runImageTool(tool, args, state) {
     const results = [];
     for (const g of gen.images) {
       const bytes = Buffer.from(g.b64, "base64");
-      const mimeType = sniffMime(bytes) || g.mimeType || "image/png";
+      const raster = sniffMime(bytes);
+      const mimeType = raster || (isSvg(bytes) ? "image/svg+xml" : g.mimeType === "image/svg+xml" ? null : g.mimeType || "image/png");
+      if (!mimeType) throw new ToolError("The model's SVG wasn't a valid SVG file. Try again, or ask for png.");
+      if (opts.format === "svg" && mimeType !== "image/svg+xml") {
+        throw new ToolError("The model returned a raster image instead of an SVG. Try again, or ask for png.");
+      }
+      // What the image is stored under in list_images: the user's prompt, or for the fixed-prompt tools what was done.
+      const label = tool === "upscale_image" ? `upscaled to ${opts.resolution}` : g.prompt;
       const stored = await storeImage(env, origin, bytes, mimeType, {
         model: opts.model,
         tool,
-        prompt: truncateUtf8(g.prompt, 600),
+        prompt: truncateUtf8(label, 600),
         created,
       });
-      results.push({ ...stored, bytes, mimeType, dims: imageDimensions(bytes), prompt: g.prompt });
+      const preview = g.preview ? Buffer.from(g.preview.b64, "base64") : null;
+      results.push({ ...stored, bytes, mimeType, dims: imageDimensions(bytes), prompt: g.prompt, preview });
     }
     await bumpDailyCount(env, usage, results.length);
     console.log(
@@ -944,8 +1125,17 @@ async function runImageTool(tool, args, state) {
       const tag = multiPrompt ? ` (prompt: "${truncateUtf8(r.prompt, 80)}")` : "";
       lines.push(`${many ? `Image ${i + 1}${tag}: ` : "Image ready: "}${r.url}`);
       lines.push(`${many ? "  " : ""}Image id: ${r.id} · ${size} · ${r.mimeType}`);
-      const attach = budget >= r.bytes.length;
-      if (attach) budget -= r.bytes.length;
+      // Claude can't view SVG: attach the model's PNG preview instead, if it sent one.
+      const svg = r.mimeType === "image/svg+xml";
+      const shown = svg ? (r.preview && sniffMime(r.preview) ? r.preview : null) : r.bytes;
+      const attach = !!shown && budget >= shown.length;
+      if (attach) budget -= shown.length;
+      if (svg) {
+        lines.push(
+          `${many ? "  " : ""}SVG vector file${attach ? " (a PNG preview is attached)" : "; you can't see it, so describe it from the prompt"}. ` +
+            "It can't be passed to edit_image; make a png version to edit it.",
+        );
+      }
       images.push({
         url: r.url,
         id: r.id,
@@ -957,7 +1147,7 @@ async function runImageTool(tool, args, state) {
         prompt: multiPrompt ? r.prompt : undefined,
       });
       // Re-encode from the decoded bytes so the payload is guaranteed to be plain base64.
-      if (attach) content.push({ type: "image", data: r.bytes.toString("base64"), mimeType: r.mimeType });
+      if (attach) content.push({ type: "image", data: shown.toString("base64"), mimeType: sniffMime(shown) });
     });
     lines.push(`Model: ${MODELS[opts.model].label}`);
     lines.push(
@@ -967,7 +1157,9 @@ async function runImageTool(tool, args, state) {
     );
     if (gen.note) lines.push(`Model note: ${gen.note}`);
     if (gen.failed) lines.push(`Note: ${gen.failed} of ${opts.total} images failed: ${gen.failedReason}`);
-    if (images.some((im) => !im.preview)) lines.push("(Some images are large and not attached here; open the links to see them.)");
+    if (images.some((im) => !im.preview && im.mimeType !== "image/svg+xml")) {
+      lines.push("(Some images are large and not attached here; open the links to see them.)");
+    }
 
     content.unshift({ type: "text", text: lines.join("\n") });
     const first = images[0];
@@ -1618,7 +1810,7 @@ async function openAiImage(env, opts, inputs, sizeHint) {
     : openAiSize(opts.aspectRatio || "1:1", opts.resolution);
   // One request makes all variations (n); the API returns them together.
   const fields = { model: opts.model, prompt: opts.prompt, size, quality: opts.quality, output_format: opts.format, n: opts.count };
-  if (opts.format !== "png") fields.output_compression = 90;
+  if (opts.format === "jpeg" || opts.format === "webp") fields.output_compression = 90; // not allowed with svg
   if (opts.background && opts.background !== "auto") fields.background = opts.background;
 
   let res;
@@ -1656,15 +1848,13 @@ async function openAiImage(env, opts, inputs, sizeHint) {
 
 /** Gemini API generateContent with image output (Nano Banana models). One request per variation, run in parallel. */
 async function geminiImage(env, opts, inputs) {
-  if (opts.count === 1) {
-    const one = await geminiOne(env, opts, inputs);
-    return { images: [one], note: one.note };
-  }
+  if (opts.count === 1) return geminiOne(env, opts, inputs);
   const settled = await Promise.allSettled(Array.from({ length: opts.count }, () => geminiOne(env, opts, inputs)));
-  const images = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+  const ok = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
   const failures = settled.filter((s) => s.status === "rejected");
-  if (!images.length) throw failures[0].reason;
-  const note = images.find((im) => im.note)?.note;
+  if (!ok.length) throw failures[0].reason;
+  const images = ok.flatMap((r) => r.images);
+  const note = ok.find((r) => r.note)?.note;
   return {
     images,
     note,
@@ -1675,13 +1865,18 @@ async function geminiImage(env, opts, inputs) {
 
 async function geminiOne(env, opts, inputs) {
   const base = (env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-  const parts = inputs.map((img) => ({
-    inlineData: { mimeType: img.mimeType, data: Buffer.from(img.bytes).toString("base64") },
-  }));
+  const part = (img) => ({ inlineData: { mimeType: img.mimeType, data: Buffer.from(img.bytes).toString("base64") } });
+  const parts = inputs.map(part);
+  // Masked edit: the first image is the one to change, the mask (white = change) comes after the references.
+  if (opts.maskInput) {
+    parts[0].imageMetadata = { referenceType: "BASE_IMAGE" };
+    parts.push({ ...part(opts.maskInput), imageMetadata: { referenceType: "MASK" } });
+  }
   parts.push({ text: opts.prompt });
   const imageConfig = { imageSize: opts.resolution };
   if (opts.aspectRatio) imageConfig.aspectRatio = opts.aspectRatio;
-  if (opts.background) imageConfig.background = opts.background;
+  if (opts.background) imageConfig.background = opts.background.toUpperCase(); // API enum: AUTO, TRANSPARENT, OPAQUE
+  if (opts.task) imageConfig.task = opts.task; // UPSCALE or SVG_LAYERING
 
   const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(opts.model)}:generateContent`, {
     method: "POST",
@@ -1698,22 +1893,43 @@ async function geminiOne(env, opts, inputs) {
     throw new ToolError(`Google returned an error (${res.status}): ${String(detail).slice(0, 600)}`);
   }
   const candidate = json?.candidates?.[0];
-  const allParts = candidate?.content?.parts || [];
-  const images = allParts.filter((p) => (p.inlineData || p.inline_data) && !p.thought);
-  const last = images[images.length - 1];
-  const text = allParts
-    .filter((p) => typeof p.text === "string" && !p.thought)
-    .map((p) => p.text)
-    .join(" ")
-    .trim();
-  if (!last) {
+  const allParts = (candidate?.content?.parts || []).filter((p) => !p.thought);
+  const blobs = allParts
+    .map((p) => p.inlineData || p.inline_data)
+    .filter(Boolean)
+    .map((d) => ({ b64: d.data, mimeType: d.mimeType || d.mime_type || "image/png" }));
+  const svgText = (t) => /^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(t);
+  const texts = allParts.filter((p) => typeof p.text === "string").map((p) => p.text);
+  const text = texts.filter((t) => !svgText(t)).join(" ").trim();
+  const note = text ? text.slice(0, 300) : undefined;
+  const noImage = () => {
     const reason = json?.promptFeedback?.blockReason || candidate?.finishReason;
-    throw new ToolError(
-      `Google returned no image${reason ? ` (reason: ${reason})` : ""}${text ? `: ${text.slice(0, 400)}` : "."}`,
-    );
+    return new ToolError(`Google returned no image${reason ? ` (reason: ${reason})` : ""}${text ? `: ${text.slice(0, 400)}` : "."}`);
+  };
+
+  if (opts.task === "SVG_LAYERING") {
+    // The SVG comes as an image/svg+xml blob (or as text), usually with a flattened PNG preview.
+    let svg = blobs.find((b) => b.mimeType === "image/svg+xml");
+    if (!svg) {
+      const t = texts.find(svgText);
+      if (t) svg = { b64: Buffer.from(t, "utf8").toString("base64"), mimeType: "image/svg+xml" };
+    }
+    if (!svg) throw blobs.length ? new ToolError("Google returned a raster image but no SVG. Try again, or ask for png.") : noImage();
+    const preview = blobs.filter((b) => b.mimeType !== "image/svg+xml").pop();
+    return { images: [{ ...svg, preview }], note };
   }
-  const data = last.inlineData || last.inline_data;
-  return { b64: data.data, mimeType: data.mimeType || data.mime_type || "image/png", note: text ? text.slice(0, 300) : undefined };
+  if (!blobs.length) throw noImage();
+  // UPSCALE returns one image per input, in order; otherwise the last image is the final one.
+  if (opts.task === "UPSCALE") {
+    const missing = inputs.length - blobs.length;
+    return {
+      images: blobs.slice(0, inputs.length),
+      note,
+      failed: missing > 0 ? missing : undefined,
+      failedReason: missing > 0 ? "Google returned fewer images than it was given." : undefined,
+    };
+  }
+  return { images: [blobs[blobs.length - 1]], note };
 }
 
 /**
@@ -1763,7 +1979,7 @@ async function serveImage(request, env, url) {
     return new Response("Method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
   }
   const name = url.pathname.slice("/img/".length);
-  if (!/^[A-Za-z0-9_-]{16,64}\.(png|jpg|webp|gif)$/.test(name) || !env.IMAGES) {
+  if (!/^[A-Za-z0-9_-]{16,64}\.(png|jpg|webp|gif|svg)$/.test(name) || !env.IMAGES) {
     return new Response("Not found\n", { status: 404 });
   }
   const object = await env.IMAGES.get(`img/${name}`);
@@ -1774,6 +1990,8 @@ async function serveImage(request, env, url) {
   headers.set("content-length", String(object.size));
   headers.set("x-content-type-options", "nosniff");
   headers.set("access-control-allow-origin", "*");
+  // An SVG opened directly is a document on this origin: never let it run scripts or load anything.
+  headers.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox");
   headers.set(
     "content-disposition",
     `${url.searchParams.has("download") ? "attachment" : "inline"}; filename="imagegen-${name}"`,
@@ -2028,7 +2246,7 @@ async function loadInputImages(env, origin, refs) {
     let sourceUrl = null;
     let sourceId = null;
 
-    const bare = ref.match(/^([A-Za-z0-9_-]{16,64})(?:\.(png|jpg|jpeg|webp|gif))?$/);
+    const bare = ref.match(/^([A-Za-z0-9_-]{16,64})(?:\.(png|jpg|jpeg|webp|gif|svg))?$/);
     if (bare) {
       ownName = bare[2] ? `${bare[1]}.${bare[2] === "jpeg" ? "jpg" : bare[2]}` : bare[1];
     } else {
@@ -2040,7 +2258,7 @@ async function loadInputImages(env, origin, refs) {
       }
       // Links to images from this server (any hostname it has been reachable under) are read
       // straight from R2; a Worker can't reliably fetch its own URL.
-      const m = u.pathname.match(/^\/img\/([A-Za-z0-9_-]{16,64}\.(?:png|jpg|webp|gif))$/);
+      const m = u.pathname.match(/^\/img\/([A-Za-z0-9_-]{16,64}\.(?:png|jpg|webp|gif|svg))$/);
       const own = m && (u.origin === origin || (await env.IMAGES.head(`img/${m[1]}`)));
       if (own) ownName = m[1];
       else {
@@ -2073,6 +2291,9 @@ async function loadInputImages(env, origin, refs) {
     if (!bytes || bytes.length === 0) throw new ToolError(`Empty image: ${ref.slice(0, 120)}`);
     if (bytes.length > MAX_INPUT_BYTES) throw new ToolError(`Image too large (max ${MAX_INPUT_BYTES / 1048576} MB).`);
     const mimeType = sniffMime(bytes);
+    if (!mimeType && isSvg(bytes)) {
+      throw new ToolError(`${ref.slice(0, 120)} is an SVG, which the models can't take as input. Make a png version and use that.`);
+    }
     if (!mimeType || mimeType === "image/gif") {
       throw new ToolError(`Unsupported image type for ${ref.slice(0, 120)} (use PNG, JPEG or WebP).`);
     }
@@ -2152,7 +2373,7 @@ async function listImages(state, args) {
   do {
     const page = await env.IMAGES.list({ prefix: "img/", limit: 1000, cursor, include: ["customMetadata"] });
     for (const o of page.objects) {
-      const m = /^img\/([A-Za-z0-9_-]{16,64})\.(png|jpg|webp|gif)$/.exec(o.key);
+      const m = /^img\/([A-Za-z0-9_-]{16,64})\.(png|jpg|webp|gif|svg)$/.exec(o.key);
       if (!m) continue;
       const meta = o.customMetadata || {};
       const item = {
@@ -2393,11 +2614,17 @@ function truncateUtf8(s, maxBytes) {
 }
 
 function mimeFor(format) {
-  return { jpeg: "image/jpeg", jpg: "image/jpeg", png: "image/png", webp: "image/webp" }[format] || "image/png";
+  return { jpeg: "image/jpeg", jpg: "image/jpeg", png: "image/png", webp: "image/webp", svg: "image/svg+xml" }[format] || "image/png";
 }
 
 function extFor(mimeType) {
-  return { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" }[mimeType] || "png";
+  return { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/svg+xml": "svg" }[mimeType] || "png";
+}
+
+/** True if the bytes look like an SVG document (optionally after a BOM, XML declaration and comments). */
+export function isSvg(b) {
+  const head = new TextDecoder().decode(b.subarray(0, 1024)); // drops a leading BOM itself
+  return /^\s*(<\?xml[^>]*\?>\s*)?(<!--[\s\S]*?-->\s*|<!DOCTYPE[^>]*>\s*)*<svg[\s>]/i.test(head);
 }
 
 function ascii(bytes, start, end) {

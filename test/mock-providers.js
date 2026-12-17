@@ -12,10 +12,16 @@
 // containing "too-long" comes back with status "incomplete". GET https://mock.test/__gemini returns (and
 // resets) the last text interaction, the last image request, the uploads and the deleted file names. OpenAI's transcription endpoint
 // returns "Hello from OpenAI." and GET https://mock.test/__openai_audio the last transcription request.
+//
+// Images: output_format "svg" makes OpenAI return an SVG; GET https://mock.test/__openai_image returns the last
+// image request's fields. Gemini's imageConfig.task UPSCALE returns one PNG per input image; SVG_LAYERING returns
+// an SVG blob plus a PNG preview (a prompt with "svg-as-text" sends the SVG as text, "no-svg" sends only a PNG).
 
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEklEQVR4nGP4z8DAwMDAxMDAAAAeBgMBmgS2IwAAAABJRU5ErkJggg==";
 const PNG = Uint8Array.from(atob(PNG_B64), (c) => c.charCodeAt(0));
+const SVG = '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 3"><rect width="2" height="3"/></svg>';
+const SVG_B64 = btoa(SVG);
 
 // One second of silence as a 24 kHz, mono, 16-bit WAV: 44-byte header plus 48,000 bytes of samples.
 function makeWav() {
@@ -41,6 +47,7 @@ const WAV_B64 = btoa(Array.from(makeWav(), (b) => String.fromCharCode(b)).join("
 let lastSpeech = null;
 let gemini = { interaction: null, image: null, uploads: [], deleted: [], polls: 0 };
 let lastOpenAiAudio = null;
+let lastOpenAiImage = null;
 const files = new Map(); // name -> file
 let fileSeq = 0;
 
@@ -67,6 +74,7 @@ export default {
       return json(200, out);
     }
     if (url.hostname === "mock.test" && url.pathname === "/__openai_audio") return json(200, lastOpenAiAudio);
+    if (url.hostname === "mock.test" && url.pathname === "/__openai_image") return json(200, lastOpenAiImage);
 
     if (url.hostname === "openai.test") {
       counts.openai++;
@@ -81,10 +89,19 @@ export default {
         };
         return json(200, { text: "Hello from OpenAI." });
       }
-      let n = 1;
-      if (url.pathname === "/v1/images/generations") n = Number(JSON.parse(body).n || 1);
-      else n = Number(/name="n"\r\n\r\n(\d+)/.exec(body)?.[1] || 1);
-      return json(200, { data: Array.from({ length: n }, () => ({ b64_json: PNG_B64 })), output_format: "png" });
+      let fields;
+      if (url.pathname === "/v1/images/generations") fields = JSON.parse(body);
+      else {
+        fields = {};
+        for (const m of body.matchAll(/name="([a-z_]+)"\r\n\r\n([^\r]*)/g)) fields[m[1]] = m[2];
+      }
+      lastOpenAiImage = fields;
+      const n = Number(fields.n || 1);
+      const svg = fields.output_format === "svg";
+      return json(200, {
+        data: Array.from({ length: n }, () => ({ b64_json: svg ? SVG_B64 : PNG_B64 })),
+        output_format: svg ? "svg" : "png",
+      });
     }
 
     if (url.hostname === "gemini.test" && url.pathname.startsWith("/upload-session/")) {
@@ -146,6 +163,18 @@ export default {
         return output([{ type: "audio", data: WAV_B64 }]);
       }
       gemini.image = JSON.parse(body);
+      const task = gemini.image.generationConfig?.imageConfig?.task;
+      const png = { inlineData: { mimeType: "image/png", data: PNG_B64 } };
+      const reply = (parts) => json(200, { candidates: [{ content: { parts } }] });
+      if (task === "UPSCALE") {
+        const inputs = gemini.image.contents[0].parts.filter((p) => p.inlineData).length;
+        return reply(Array.from({ length: inputs }, () => png));
+      }
+      if (task === "SVG_LAYERING") {
+        if (body.includes("no-svg")) return reply([png]);
+        if (body.includes("svg-as-text")) return reply([{ text: SVG }, png]);
+        return reply([{ inlineData: { mimeType: "image/svg+xml", data: SVG_B64 } }, png]);
+      }
       if (body.includes("blocked")) {
         return json(200, { candidates: [{ finishReason: "SAFETY", content: { parts: [{ text: "Nope." }] } }] });
       }

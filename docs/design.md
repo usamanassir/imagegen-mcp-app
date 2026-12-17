@@ -55,7 +55,7 @@ Any other session id is treated as "supports UI".
 
 ## Tools
 
-### generate_image / edit_image
+### generate_image / edit_image / remove_background / upscale_image
 
 `normalizeArgs` validates the arguments and produces `opts`:
 
@@ -63,6 +63,18 @@ Any other session id is treated as "supports UI".
 - `count`: variations per prompt (1–4).
 - model, aspect ratio, resolution, quality, format, background: validated against the enums at the top of
   `src/index.js`. `transparent` background forces `png` when `jpeg` was requested.
+- Capability flags on each `MODELS` entry (`svg`, `mask`, `cutout`, `upscale`) decide what a model may be asked
+  for. The tool descriptions list them so Claude can choose, and `normalizeArgs` refuses a mismatch with an error
+  naming a model that can do it. `remove_background` and `upscale_image` are only listed when a capable model
+  has its key, and `normalizeToolArgs` turns them into the same `opts` with a fixed prompt.
+- Gemini: `background` goes in `imageConfig.background` upper-cased (the API enum is `AUTO`, `TRANSPARENT`,
+  `OPAQUE`); `svg` sets `imageConfig.task: "SVG_LAYERING"`, upscaling `"UPSCALE"`. A mask is sent as an extra
+  image part with `imageMetadata.referenceType: "MASK"`, and the first image gets `"BASE_IMAGE"`. Masks must be
+  PNGs of the first image's size. Masks are Gemini only: OpenAI's masks mark the area to change with
+  transparency instead of white, and offering both rules would invite mistakes.
+- SVG replies: Gemini may send the SVG as an `image/svg+xml` blob or as text, usually with a PNG preview that
+  is attached for Claude (it can't view SVG). OpenAI returns the SVG base64 in `b64_json`; `n` is 1 and
+  `output_compression` is left out, as the API requires.
 
 `runImageTool` then:
 
@@ -215,6 +227,9 @@ The HTML lives in a template literal, so it must not contain backticks or `${`.
 - One shared secret (`MCP_TOKEN`) in the URL or a Bearer header. Anyone holding it can generate images
   on the owner's bill; `DAILY_LIMIT` and the providers' own budgets bound the damage.
 - Image and audio links are public but unguessable (128-bit random ids). Uploads reuse the same id space.
+- `/img/` responses carry `Content-Security-Policy: default-src 'none'; …; sandbox`, so an SVG opened
+  directly can't run scripts or load anything, whatever the model put in it. Inside an `<img>` tag SVGs never run
+  scripts anyway.
 - Provider API keys stay in Worker secrets; nothing in a tool result or the viewer reveals them.
 - Remote image downloads are bounded in time (30 s) and size (20 MB), and only `http(s)` is allowed. Remote
   audio/video downloads: 60 s to start, 100 MB (25 MB for OpenAI, 20 MB without a `content-length`).

@@ -179,6 +179,8 @@ describe("tools/list", () => {
     expect(all.map((t) => t.name)).toEqual([
       "generate_image",
       "edit_image",
+      "remove_background",
+      "upscale_image",
       "create_upload_link",
       "list_images",
       "text_to_speech",
@@ -190,6 +192,9 @@ describe("tools/list", () => {
     const openaiOnly = (await rpc("tools/list", {}, { env: { GEMINI_API_KEY: "" } })).result.tools;
     expect(openaiOnly.map((t) => t.name)).not.toContain("text_to_speech");
     expect(openaiOnly.map((t) => t.name)).not.toContain("analyze_media");
+    expect(openaiOnly.map((t) => t.name)).not.toContain("remove_background");
+    expect(openaiOnly.map((t) => t.name)).not.toContain("upscale_image");
+    expect(openaiOnly[1].inputSchema.properties.mask.description).toContain("only some models");
     expect(openaiOnly.find((t) => t.name === "transcribe_audio").inputSchema.properties.model.enum).toEqual(["gpt-transcribe"]);
     expect(openaiOnly[0].inputSchema.properties.model.enum).toEqual(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]);
     expect(openaiOnly[1].description).toContain("prefer gpt-image-2.6-sunburst and");

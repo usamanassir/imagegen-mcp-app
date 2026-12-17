@@ -48,15 +48,15 @@ Responses are JSON.
 
 ## Tools
 
-All image-making tools share these optional arguments:
+`generate_image` and `edit_image` share these optional arguments:
 
 | Argument | Values | Default | Notes |
 |---|---|---|---|
 | `model` | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3` | `DEFAULT_MODEL` | Only models whose provider key is set are listed |
 | `resolution` | `1K`, `2K`, `4K` | `1K` | |
 | `quality` | `low`, `medium`, `high`, `xhigh`, `max`, `auto` | `DEFAULT_QUALITY` | OpenAI only |
-| `format` | `jpeg`, `png`, `webp` | `jpeg` | OpenAI only; `transparent` forces `png` |
-| `background` | `auto`, `transparent`, `opaque` | — | OpenAI and `gemini-nano-banana-3` |
+| `format` | `jpeg`, `png`, `webp`, `svg` | `jpeg` | jpeg/png/webp: OpenAI only; `transparent` forces `png`. `svg`: models with `svg: true`, `count` must be 1 |
+| `background` | `auto`, `transparent`, `opaque` | — | Sent to Gemini as `TRANSPARENT` etc. |
 | `count` | 1–4 | 1 | Variations per prompt |
 | `prompts` | 1–4 strings | — | Instead of `prompt`; `prompts × count ≤ 4` |
 
@@ -69,12 +69,27 @@ plus the shared ones.
 
 Arguments: `images` (1–8 references: an id, `<id>.<ext>`, a link to this server, or a public `https`
 image URL), `prompt` (or `prompts`), optional `aspect_ratio` (default: keep the first image's shape),
-plus the shared ones.
+optional `mask` (models with `mask: true`: a PNG the same size as the first image, white = change), plus the
+shared ones. SVG images are refused as input.
 
-### Result of `generate_image` / `edit_image`
+### `remove_background`
+
+Listed when a model with `cutout: true` has its key set (Nano Banana 3). Arguments: `image` (id or URL),
+optional `keep` (what to keep, ≤ 500 characters; default "the main subject"), optional `resolution` (default:
+the size class closest to the input's longest edge). Sends a fixed cut-out prompt with
+`imageConfig.background: "TRANSPARENT"`; the result is a PNG.
+
+### `upscale_image`
+
+Listed when a model with `upscale: true` has its key set. Arguments: `images` (1–4 ids or URLs),
+`resolution` (`2K` default, or `4K`). One request with `imageConfig.task: "UPSCALE"`; returns one image per
+input, in order. Each output counts towards `DAILY_LIMIT`.
+
+### Result of the image tools
 
 `content`: one text block (links, ids, model, notes) followed by `image` blocks (base64) for every image
-that fits the `PREVIEW_MAX_BYTES` budget.
+that fits the `PREVIEW_MAX_BYTES` budget. For an SVG the block is the model's PNG preview when it sent one
+(Nano Banana 3), otherwise there is none; the image's `mimeType` stays `image/svg+xml`.
 
 `structuredContent`:
 

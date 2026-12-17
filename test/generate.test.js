@@ -43,7 +43,7 @@ describe("generate_image: single", () => {
     const geminiLog = async () => (await fetch("https://mock.test/__gemini")).json();
     let r = await call("generate_image", { prompt: "logo", model: "gemini-nano-banana-3", background: "transparent" });
     expect(r.isError).toBeUndefined();
-    expect((await geminiLog()).image.generationConfig.imageConfig).toMatchObject({ background: "transparent", imageSize: "1K" });
+    expect((await geminiLog()).image.generationConfig.imageConfig).toMatchObject({ background: "TRANSPARENT", imageSize: "1K" });
 
     r = await call("generate_image", { prompt: "logo", model: "gemini-nano-banana-3" });
     expect(r.isError).toBeUndefined();

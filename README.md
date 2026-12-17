@@ -5,7 +5,10 @@
 A small remote MCP server on **Cloudflare Workers** that gives Claude these tools:
 
 - **`generate_image`**: creates a new image from a description.
-- **`edit_image`**: changes earlier images or combines several reference images.
+- **`edit_image`**: changes earlier images or combines several reference images. With a mask, only the marked
+  area changes.
+- **`remove_background`**: cuts the subject out onto a transparent background (needs a Gemini API key).
+- **`upscale_image`**: enlarges images to 2K or 4K without changing them (needs a Gemini API key).
 - **`create_upload_link`**: lets Claude upload an image, recording or video you attached in the chat so it can edit,
   restore, transcribe or watch it.
 - **`list_images`**: finds earlier images by date or prompt, so you can say "edit the logo from yesterday".
@@ -112,6 +115,9 @@ Then just ask, for example:
 - "Make a flat vector logo for a café called 'Olive & Ember', transparent background, png."
 - "Now make it night time and keep everything else the same." (Claude calls `edit_image` on the last image.)
 - "Do the same prompt with Nano Banana so I can compare."
+- "Make the café logo as an SVG." (an editable vector file)
+- "Remove the background from this product photo." / "Upscale this to 4K for printing."
+- "Change only the sky to a sunset." (Claude makes a mask in code and edits just that area.)
 
 ### Editing images you attach in the chat
 
@@ -159,19 +165,26 @@ has to be in the URL. Clients that let you set request headers, such as Claude C
 
 ## Models and options
 
-| Model id | Use it for |
-|---|---|
-| `gpt-image-2.6-flare` (default) | Fast, high quality, excellent text rendering |
-| `gpt-image-2.6-sunburst` | Slower; the highest fidelity and the most precise edits |
-| `gemini-nano-banana-3` | Editing, combining up to 8 reference images, and transparent backgrounds |
+| Model id | Use it for | SVG | Mask edits | Background removal, upscaling |
+|---|---|---|---|---|
+| `gpt-image-2.6-flare` (default) | Fast, high quality, excellent text rendering | yes | — | — |
+| `gpt-image-2.6-sunburst` | Slower; the highest fidelity and the most precise edits | yes | — | — |
+| `gemini-nano-banana-3` | Editing, combining up to 8 reference images, transparent backgrounds | yes (layered) | yes | yes |
+
+Each model's abilities are in the tool descriptions, so Claude picks a model that can do the job, and the server
+answers with a clear error if it picks one that can't.
 
 A model only appears if its provider's key is set. Claude picks the options from your request:
 
 - `aspect_ratio`: 1:1, 2:3, 3:2, 3:4, 4:3, 9:16, 16:9 or 21:9.
 - `resolution`: 1K (default), 2K or 4K.
 - `quality` (OpenAI only): low, medium, high, xhigh, max or auto. The default is `DEFAULT_QUALITY` (`auto`).
-- `format` (OpenAI only): jpeg (default), png or webp.
-- `background` (OpenAI and Nano Banana 3): transparent or opaque.
+- `format`: jpeg (default), png or webp for OpenAI (Google picks png or jpeg itself), or svg on any model. An SVG
+  is a vector file that scales to any size and opens in Illustrator, Figma or Inkscape. Nano Banana 3 also sends a
+  PNG preview so Claude can check it; with OpenAI, Claude can't see the SVG. SVGs can't be passed to `edit_image`.
+- `background`: transparent or opaque.
+- `mask` (`edit_image`, Nano Banana 3 only): a black-and-white PNG the same size as the image; white is changed,
+  black stays exactly as it was. Claude makes it in its code sandbox and uploads it with `create_upload_link`.
 - `count`: 1 (default) to 4 variations per prompt.
 - `prompts`: up to 4 different prompts in one call, instead of `prompt`.
 
