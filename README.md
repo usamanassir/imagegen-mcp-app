@@ -16,7 +16,7 @@ A small remote MCP server on **Cloudflare Workers** that gives Claude these tool
 - **`analyze_media`**: watches a video or listens to a recording and answers questions about it: "summarize this
   YouTube video", "what does the chef add at 3:20?". Claude can't watch video itself (needs a Gemini API key).
 
-It works with **OpenAI GPT Image 2.6** (Flare, Sunburst) and **Google Nano Banana** (3 and 2). Images are saved
+It works with **OpenAI GPT Image 2.6** (Flare, Sunburst) and **Google Nano Banana 3**. Images are saved
 in Cloudflare R2, and each one gets its own link. Claude also gets a copy of the image so it can look
 at the result, and apps that support MCP Apps show the image right in the chat.
 
@@ -164,7 +164,6 @@ has to be in the URL. Clients that let you set request headers, such as Claude C
 | `gpt-image-2.6-flare` (default) | Fast, high quality, excellent text rendering |
 | `gpt-image-2.6-sunburst` | Slower; the highest fidelity and the most precise edits |
 | `gemini-nano-banana-3` | Editing, combining up to 8 reference images, and transparent backgrounds |
-| `gemini-3.1-flash-image` | Nano Banana 2: older; costs more per image than Nano Banana 3 |
 
 A model only appears if its provider's key is set. Claude picks the options from your request:
 

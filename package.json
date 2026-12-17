@@ -31,7 +31,7 @@
         "description": "R2 bucket where generated images are stored (R2 must be enabled on your account once)."
       },
       "DEFAULT_MODEL": {
-        "description": "Model used when you don't name one: `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3` or `gemini-3.1-flash-image`."
+        "description": "Model used when you don't name one: `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` or `gemini-nano-banana-3`."
       },
       "DEFAULT_QUALITY": {
         "description": "Default OpenAI quality: `low`, `medium`, `high`, `xhigh`, `max` or `auto`."

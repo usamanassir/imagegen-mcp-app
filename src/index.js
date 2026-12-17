@@ -47,12 +47,6 @@ const MODELS = {
     provider: "google",
     label: "Google Nano Banana 3",
     note: "strong at editing and at combining several reference images; can make transparent backgrounds",
-    background: true, // takes imageConfig.background; other Google models ignore it
-  },
-  "gemini-3.1-flash-image": {
-    provider: "google",
-    label: "Google Nano Banana 2",
-    note: "older Google model; costs more per image than Nano Banana 3",
   },
 };
 
@@ -848,12 +842,6 @@ function normalizeArgs(tool, args, env) {
     total: prompts.length,
     images: [],
   };
-  if (opts.background && opts.provider === "google" && !MODELS[model].background) {
-    if (opts.background === "transparent") {
-      throw new ToolError(`${MODELS[model].label} can't make transparent backgrounds; use gemini-nano-banana-3 or an OpenAI model.`);
-    }
-    opts.background = undefined;
-  }
   if (opts.background === "transparent" && opts.format === "jpeg") opts.format = "png";
   if (args.count !== undefined) {
     const n = Number(args.count);

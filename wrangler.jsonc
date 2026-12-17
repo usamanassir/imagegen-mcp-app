@@ -14,7 +14,7 @@
   // Secrets are NOT set here. Set them with `npx wrangler secret put <NAME>`:
   //   MCP_TOKEN       long random string; it goes into your connector URL
   //   OPENAI_API_KEY  for gpt-image-2.6-flare / gpt-image-2.6-sunburst and gpt-transcribe
-  //   GEMINI_API_KEY  for gemini-nano-banana-3 / gemini-3.1-flash-image, text to speech,
+  //   GEMINI_API_KEY  for gemini-nano-banana-3, text to speech,
   //                   transcribe_audio and analyze_media (gemini-4-hydrogen / gemini-4-carbon)
   "vars": {
     "DEFAULT_MODEL": "gpt-image-2.6-flare",

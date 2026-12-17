@@ -52,11 +52,11 @@ All image-making tools share these optional arguments:
 
 | Argument | Values | Default | Notes |
 |---|---|---|---|
-| `model` | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3`, `gemini-3.1-flash-image` | `DEFAULT_MODEL` | Only models whose provider key is set are listed |
+| `model` | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3` | `DEFAULT_MODEL` | Only models whose provider key is set are listed |
 | `resolution` | `1K`, `2K`, `4K` | `1K` | |
 | `quality` | `low`, `medium`, `high`, `xhigh`, `max`, `auto` | `DEFAULT_QUALITY` | OpenAI only |
 | `format` | `jpeg`, `png`, `webp` | `jpeg` | OpenAI only; `transparent` forces `png` |
-| `background` | `auto`, `transparent`, `opaque` | — | OpenAI and `gemini-nano-banana-3`; `transparent` on another Google model is an error, other values are ignored there |
+| `background` | `auto`, `transparent`, `opaque` | — | OpenAI and `gemini-nano-banana-3` |
 | `count` | 1–4 | 1 | Variations per prompt |
 | `prompts` | 1–4 strings | — | Instead of `prompt`; `prompts × count ≤ 4` |
 

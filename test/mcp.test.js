@@ -185,7 +185,7 @@ describe("tools/list", () => {
       "transcribe_audio",
       "analyze_media",
     ]);
-    expect(all[0].inputSchema.properties.model.enum).toHaveLength(4);
+    expect(all[0].inputSchema.properties.model.enum).toHaveLength(3);
 
     const openaiOnly = (await rpc("tools/list", {}, { env: { GEMINI_API_KEY: "" } })).result.tools;
     expect(openaiOnly.map((t) => t.name)).not.toContain("text_to_speech");
@@ -197,8 +197,8 @@ describe("tools/list", () => {
   });
 
   it("uses DEFAULT_MODEL and DEFAULT_QUALITY when valid, else falls back", async () => {
-    let t = (await rpc("tools/list", {}, { env: { DEFAULT_MODEL: "gemini-3.1-flash-image", DEFAULT_QUALITY: "high" } })).result.tools[0];
-    expect(t.inputSchema.properties.model.default).toBe("gemini-3.1-flash-image");
+    let t = (await rpc("tools/list", {}, { env: { DEFAULT_MODEL: "gemini-nano-banana-3", DEFAULT_QUALITY: "high" } })).result.tools[0];
+    expect(t.inputSchema.properties.model.default).toBe("gemini-nano-banana-3");
     expect(t.inputSchema.properties.quality.default).toBe("high");
     t = (await rpc("tools/list", {}, { env: { DEFAULT_MODEL: "bogus", DEFAULT_QUALITY: "bogus" } })).result.tools[0];
     expect(t.inputSchema.properties.model.default).toBe("gpt-image-2.6-flare");
@@ -208,7 +208,7 @@ describe("tools/list", () => {
   it("falls back to all models when no key is set, and errors clearly on call", async () => {
     const env = { OPENAI_API_KEY: "", GEMINI_API_KEY: "" };
     const t = (await rpc("tools/list", {}, { env })).result.tools[0];
-    expect(t.inputSchema.properties.model.enum).toHaveLength(4);
+    expect(t.inputSchema.properties.model.enum).toHaveLength(3);
     const r = await call("generate_image", { prompt: "x" }, { env });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain("OPENAI_API_KEY is not set");

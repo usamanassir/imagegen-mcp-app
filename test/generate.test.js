@@ -39,17 +39,13 @@ describe("generate_image: single", () => {
     expect(textOf(r)).toContain("Model note: Here is your image.");
   });
 
-  it("sends background to Nano Banana 3 and refuses transparency on other Google models", async () => {
+  it("sends background to Nano Banana 3 only when asked", async () => {
     const geminiLog = async () => (await fetch("https://mock.test/__gemini")).json();
     let r = await call("generate_image", { prompt: "logo", model: "gemini-nano-banana-3", background: "transparent" });
     expect(r.isError).toBeUndefined();
     expect((await geminiLog()).image.generationConfig.imageConfig).toMatchObject({ background: "transparent", imageSize: "1K" });
 
-    r = await call("generate_image", { prompt: "logo", model: "gemini-3.1-flash-image", background: "transparent" });
-    expect(r.isError).toBe(true);
-    expect(textOf(r)).toContain("can't make transparent backgrounds");
-
-    r = await call("generate_image", { prompt: "logo", model: "gemini-3.1-flash-image", background: "opaque" });
+    r = await call("generate_image", { prompt: "logo", model: "gemini-nano-banana-3" });
     expect(r.isError).toBeUndefined();
     expect((await geminiLog()).image.generationConfig.imageConfig.background).toBeUndefined();
   });
