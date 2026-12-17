@@ -16,7 +16,7 @@ A small remote MCP server on **Cloudflare Workers** that gives Claude these tool
 - **`analyze_media`**: watches a video or listens to a recording and answers questions about it: "summarize this
   YouTube video", "what does the chef add at 3:20?". Claude can't watch video itself (needs a Gemini API key).
 
-It works with **OpenAI GPT Image 2.5** (Flare, Sunburst) and **Google Nano Banana** (2.1 and 2). Images are saved
+It works with **OpenAI GPT Image 2.6** (Flare, Sunburst) and **Google Nano Banana** (3 and 2). Images are saved
 in Cloudflare R2, and each one gets its own link. Claude also gets a copy of the image so it can look
 at the result, and apps that support MCP Apps show the image right in the chat.
 
@@ -30,7 +30,7 @@ Desktop.
 | | |
 |---|---|
 | Cloudflare account (free) | Workers free plan is enough to start. R2 asks for a card or PayPal once to activate, but the free tier (10 GB) costs nothing. |
-| OpenAI API key | For the GPT Image 2.5 models and plain transcription. It's billed per image, separately from ChatGPT Plus. OpenAI may ask you to verify your organization before GPT Image models work. |
+| OpenAI API key | For the GPT Image 2.6 models and plain transcription. It's billed per image, separately from ChatGPT Plus. OpenAI may ask you to verify your organization before GPT Image models work. |
 | Gemini API key | For the Nano Banana models, text to speech, transcription with speaker labels, and video/audio questions (from Google AI Studio). Optional: you can use just one provider, but text to speech and `analyze_media` need this key. |
 | A GitHub account | Only for the Deploy button (option A). |
 | A computer with Node.js 18+ | Only if you deploy from the command line (option B). |
@@ -161,10 +161,10 @@ has to be in the URL. Clients that let you set request headers, such as Claude C
 
 | Model id | Use it for |
 |---|---|
-| `gpt-image-2.5-flare` (default) | Fast, high quality, excellent text rendering |
-| `gpt-image-2.5-sunburst` | Slower; the highest fidelity and the most precise edits |
-| `gemini-nano-banana-2.1` | Editing, and combining up to 8 reference images |
-| `gemini-3.1-flash-image` | Nano Banana 2: cheaper and faster |
+| `gpt-image-2.6-flare` (default) | Fast, high quality, excellent text rendering |
+| `gpt-image-2.6-sunburst` | Slower; the highest fidelity and the most precise edits |
+| `gemini-nano-banana-3` | Editing, combining up to 8 reference images, and transparent backgrounds |
+| `gemini-3.1-flash-image` | Nano Banana 2: older; costs more per image than Nano Banana 3 |
 
 A model only appears if its provider's key is set. Claude picks the options from your request:
 
@@ -172,7 +172,7 @@ A model only appears if its provider's key is set. Claude picks the options from
 - `resolution`: 1K (default), 2K or 4K.
 - `quality` (OpenAI only): low, medium, high, xhigh, max or auto. The default is `DEFAULT_QUALITY` (`auto`).
 - `format` (OpenAI only): jpeg (default), png or webp.
-- `background` (OpenAI only): transparent or opaque.
+- `background` (OpenAI and Nano Banana 3): transparent or opaque.
 - `count`: 1 (default) to 4 variations per prompt.
 - `prompts`: up to 4 different prompts in one call, instead of `prompt`.
 
@@ -213,7 +213,8 @@ Both take:
 - `source`: a YouTube link (public videos only), an id from `create_upload_link` for a file you attached, or a
   public `https` link to an audio or video file.
 - `start` / `end` (optional): only use part of the file, e.g. `"12:00"` to `"15:00"`.
-- `model`: `gemini-4-hydrogen` (default, fast and cheap) or `gemini-4-argon` (better on long or hard recordings).
+- `model`: `gemini-4-hydrogen` (default, fast and cheap) or `gemini-4-carbon` (better on long or hard recordings,
+  about 2.7 times the price and no free tier).
   `transcribe_audio` also offers OpenAI's `gpt-transcribe`. It gives a plain transcript without speaker labels or
   timestamps, takes files up to 25 MB, and is the default when only the OpenAI key is set.
 
@@ -236,7 +237,7 @@ Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `DEFAULT_MODEL` | `gpt-image-2.5-flare` | The model used when you don't name one |
+| `DEFAULT_MODEL` | `gpt-image-2.6-flare` | The model used when you don't name one |
 | `DEFAULT_QUALITY` | `auto` | The default OpenAI quality (`medium` if the value is unset or invalid) |
 | `DAILY_LIMIT` | `100` | The most images, audio clips, transcriptions and analyses per day (UTC); `0` turns the limit off |
 | `RETENTION_DAYS` | `14` | Images, audio and uploaded files older than this are deleted by a daily job (03:23 UTC); `0` keeps them forever |

@@ -2,7 +2,7 @@
 // Quick check of a deployed imagegen-mcp server (Node 18+, no dependencies).
 //
 //   node scripts/check.mjs "https://imagegen-mcp.<you>.workers.dev/mcp/<MCP_TOKEN>"
-//   node scripts/check.mjs "<connector URL>" --generate "a red bicycle in the rain" [--model gemini-nano-banana-2.1] [--count 2]
+//   node scripts/check.mjs "<connector URL>" --generate "a red bicycle in the rain" [--model gemini-nano-banana-3] [--count 2]
 //   node scripts/check.mjs "<connector URL>" --generate "a cat, watercolor" --generate "a cat, pencil sketch"   (several prompts)
 //   node scripts/check.mjs "<connector URL>" --upload photo.jpg [--describe "old family photo"]
 //   node scripts/check.mjs "<connector URL>" --list [--query logo]

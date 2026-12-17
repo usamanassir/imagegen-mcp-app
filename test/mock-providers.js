@@ -10,7 +10,7 @@
 // are PROCESSING until polled once; bytes containing "process-fail" end up FAILED. Text interactions answer
 // "Mock answer: <first 40 chars of the prompt>"; a prompt containing "no-text" gets no text back and one
 // containing "too-long" comes back with status "incomplete". GET https://mock.test/__gemini returns (and
-// resets) the last text interaction, the uploads and the deleted file names. OpenAI's transcription endpoint
+// resets) the last text interaction, the last image request, the uploads and the deleted file names. OpenAI's transcription endpoint
 // returns "Hello from OpenAI." and GET https://mock.test/__openai_audio the last transcription request.
 
 const PNG_B64 =
@@ -39,7 +39,7 @@ function makeWav() {
 }
 const WAV_B64 = btoa(Array.from(makeWav(), (b) => String.fromCharCode(b)).join(""));
 let lastSpeech = null;
-let gemini = { interaction: null, uploads: [], deleted: [], polls: 0 };
+let gemini = { interaction: null, image: null, uploads: [], deleted: [], polls: 0 };
 let lastOpenAiAudio = null;
 const files = new Map(); // name -> file
 let fileSeq = 0;
@@ -63,7 +63,7 @@ export default {
     if (url.hostname === "mock.test" && url.pathname === "/__speech") return json(200, lastSpeech);
     if (url.hostname === "mock.test" && url.pathname === "/__gemini") {
       const out = gemini;
-      gemini = { interaction: null, uploads: [], deleted: [], polls: 0 };
+      gemini = { interaction: null, image: null, uploads: [], deleted: [], polls: 0 };
       return json(200, out);
     }
     if (url.hostname === "mock.test" && url.pathname === "/__openai_audio") return json(200, lastOpenAiAudio);
@@ -145,6 +145,7 @@ export default {
         if (body.includes("not-wav")) return output([{ type: "audio", data: PNG_B64 }]);
         return output([{ type: "audio", data: WAV_B64 }]);
       }
+      gemini.image = JSON.parse(body);
       if (body.includes("blocked")) {
         return json(200, { candidates: [{ finishReason: "SAFETY", content: { parts: [{ text: "Nope." }] } }] });
       }

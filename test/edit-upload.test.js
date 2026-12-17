@@ -113,7 +113,7 @@ describe("edit_image", () => {
   it("works with Gemini and several reference images, and with prompts[]", async () => {
     const a = await makeImage();
     const b = await makeImage();
-    let r = await call("edit_image", { images: [a.id, b.url], prompt: "combine", model: "gemini-nano-banana-2.1" });
+    let r = await call("edit_image", { images: [a.id, b.url], prompt: "combine", model: "gemini-nano-banana-3" });
     expect(r.isError).toBeUndefined();
     expect(r.structuredContent.sources.map((s) => s.id)).toEqual([a.id, b.id]);
     r = await call("edit_image", { images: [a.id], prompts: ["as watercolor", "as sketch"] });

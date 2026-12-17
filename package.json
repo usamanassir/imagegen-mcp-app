@@ -2,7 +2,7 @@
   "name": "imagegen-mcp-app",
   "version": "1.0.0",
   "private": true,
-  "description": "Remote MCP server (Cloudflare Worker) that lets Claude generate and edit images with OpenAI GPT Image 2.5 and Google Nano Banana, speak text, transcribe recordings and understand video.",
+  "description": "Remote MCP server (Cloudflare Worker) that lets Claude generate and edit images with OpenAI GPT Image 2.6 and Google Nano Banana, speak text, transcribe recordings and understand video.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
@@ -22,7 +22,7 @@
         "description": "A long random string (at least 16 characters; let your password manager generate one). It is the password in your Claude connector URL: `https://<worker>.workers.dev/mcp/<MCP_TOKEN>`. Save it somewhere, you'll need it in the next step."
       },
       "OPENAI_API_KEY": {
-        "description": "Your [OpenAI API key](https://platform.openai.com/api-keys), used for the GPT Image 2.5 models and GPT Transcribe."
+        "description": "Your [OpenAI API key](https://platform.openai.com/api-keys), used for the GPT Image 2.6 models and GPT Transcribe."
       },
       "GEMINI_API_KEY": {
         "description": "Your [Gemini API key](https://aistudio.google.com/app/apikey), used for the Nano Banana models, text to speech, transcription and video/audio analysis."
@@ -31,7 +31,7 @@
         "description": "R2 bucket where generated images are stored (R2 must be enabled on your account once)."
       },
       "DEFAULT_MODEL": {
-        "description": "Model used when you don't name one: `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gemini-nano-banana-2.1` or `gemini-3.1-flash-image`."
+        "description": "Model used when you don't name one: `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3` or `gemini-3.1-flash-image`."
       },
       "DEFAULT_QUALITY": {
         "description": "Default OpenAI quality: `low`, `medium`, `high`, `xhigh`, `max` or `auto`."

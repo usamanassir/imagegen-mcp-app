@@ -20,8 +20,8 @@ describe("list_images", () => {
 
   it("lists newest first with prompt, model, description and server time", async () => {
     await seed([
-      [ids[0], { tool: "generate_image", model: "gpt-image-2.5-flare", prompt: "cafe logo, flat", created: "2026-11-01T10:00:00.000Z" }],
-      [ids[1], { tool: "edit_image", model: "gemini-nano-banana-2.1", prompt: "make it night", created: "2026-11-03T10:00:00.000Z" }],
+      [ids[0], { tool: "generate_image", model: "gpt-image-2.6-flare", prompt: "cafe logo, flat", created: "2026-11-01T10:00:00.000Z" }],
+      [ids[1], { tool: "edit_image", model: "gemini-nano-banana-3", prompt: "make it night", created: "2026-11-03T10:00:00.000Z" }],
       [ids[2], { tool: "upload", description: "old family photo", created: "2026-11-02T10:00:00.000Z" }],
     ]);
     const r = await call("list_images", {});
@@ -29,20 +29,20 @@ describe("list_images", () => {
     expect(sc.total).toBe(3);
     expect(sc.images.map((i) => i.id)).toEqual([ids[1], ids[2], ids[0]]);
     expect(sc.images[1]).toMatchObject({ tool: "upload", description: "old family photo", prompt: null, url: `${ORIGIN}/img/${ids[2]}.png`, bytes: PNG.length });
-    expect(sc.images[2]).toMatchObject({ model: "gpt-image-2.5-flare", prompt: "cafe logo, flat" });
+    expect(sc.images[2]).toMatchObject({ model: "gpt-image-2.6-flare", prompt: "cafe logo, flat" });
     expect(sc.now).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const t = textOf(r);
     expect(t).toContain("3 of 3 stored images, newest first. Server time now:");
-    expect(t).toContain('2026-11-03 10:00 UTC · id AAAAAAAAAAAAAAAAAAAAA2 · edit_image with gemini-nano-banana-2.1 · "make it night"');
+    expect(t).toContain('2026-11-03 10:00 UTC · id AAAAAAAAAAAAAAAAAAAAA2 · edit_image with gemini-nano-banana-3 · "make it night"');
     expect(t).toContain('uploaded by the user · "old family photo"');
   });
 
   it("filters by query over prompt, description, model and id, and honours limit", async () => {
     await seed([
-      [ids[0], { tool: "generate_image", model: "gpt-image-2.5-flare", prompt: "Cafe Logo", created: "2026-11-01T10:00:00.000Z" }],
-      [ids[1], { tool: "generate_image", model: "gpt-image-2.5-flare", prompt: "a dog", created: "2026-11-02T10:00:00.000Z" }],
+      [ids[0], { tool: "generate_image", model: "gpt-image-2.6-flare", prompt: "Cafe Logo", created: "2026-11-01T10:00:00.000Z" }],
+      [ids[1], { tool: "generate_image", model: "gpt-image-2.6-flare", prompt: "a dog", created: "2026-11-02T10:00:00.000Z" }],
       [ids[2], { tool: "upload", description: "logo sketch", created: "2026-11-03T10:00:00.000Z" }],
-      [ids[3], { tool: "generate_image", model: "gemini-nano-banana-2.1", prompt: "a cat", created: "2026-11-04T10:00:00.000Z" }],
+      [ids[3], { tool: "generate_image", model: "gemini-nano-banana-3", prompt: "a cat", created: "2026-11-04T10:00:00.000Z" }],
     ]);
     let r = await call("list_images", { query: "LOGO" });
     expect(r.structuredContent.images.map((i) => i.id)).toEqual([ids[2], ids[0]]);

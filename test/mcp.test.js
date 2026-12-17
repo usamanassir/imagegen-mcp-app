@@ -191,8 +191,8 @@ describe("tools/list", () => {
     expect(openaiOnly.map((t) => t.name)).not.toContain("text_to_speech");
     expect(openaiOnly.map((t) => t.name)).not.toContain("analyze_media");
     expect(openaiOnly.find((t) => t.name === "transcribe_audio").inputSchema.properties.model.enum).toEqual(["gpt-transcribe"]);
-    expect(openaiOnly[0].inputSchema.properties.model.enum).toEqual(["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]);
-    expect(openaiOnly[1].description).toContain("prefer gpt-image-2.5-sunburst and");
+    expect(openaiOnly[0].inputSchema.properties.model.enum).toEqual(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]);
+    expect(openaiOnly[1].description).toContain("prefer gpt-image-2.6-sunburst and");
     expect(openaiOnly[1].description).not.toContain("nano-banana");
   });
 
@@ -201,7 +201,7 @@ describe("tools/list", () => {
     expect(t.inputSchema.properties.model.default).toBe("gemini-3.1-flash-image");
     expect(t.inputSchema.properties.quality.default).toBe("high");
     t = (await rpc("tools/list", {}, { env: { DEFAULT_MODEL: "bogus", DEFAULT_QUALITY: "bogus" } })).result.tools[0];
-    expect(t.inputSchema.properties.model.default).toBe("gpt-image-2.5-flare");
+    expect(t.inputSchema.properties.model.default).toBe("gpt-image-2.6-flare");
     expect(t.inputSchema.properties.quality.default).toBe("medium");
   });
 

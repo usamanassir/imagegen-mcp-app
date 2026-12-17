@@ -52,11 +52,11 @@ All image-making tools share these optional arguments:
 
 | Argument | Values | Default | Notes |
 |---|---|---|---|
-| `model` | `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image` | `DEFAULT_MODEL` | Only models whose provider key is set are listed |
+| `model` | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, `gemini-nano-banana-3`, `gemini-3.1-flash-image` | `DEFAULT_MODEL` | Only models whose provider key is set are listed |
 | `resolution` | `1K`, `2K`, `4K` | `1K` | |
 | `quality` | `low`, `medium`, `high`, `xhigh`, `max`, `auto` | `DEFAULT_QUALITY` | OpenAI only |
 | `format` | `jpeg`, `png`, `webp` | `jpeg` | OpenAI only; `transparent` forces `png` |
-| `background` | `auto`, `transparent`, `opaque` | — | OpenAI only |
+| `background` | `auto`, `transparent`, `opaque` | — | OpenAI and `gemini-nano-banana-3`; `transparent` on another Google model is an error, other values are ignored there |
 | `count` | 1–4 | 1 | Variations per prompt |
 | `prompts` | 1–4 strings | — | Instead of `prompt`; `prompts × count ≤ 4` |
 
@@ -81,8 +81,8 @@ that fits the `PREVIEW_MAX_BYTES` budget.
 ```jsonc
 {
   // first image, kept for compatibility with older viewers
-  "url": "https://…/img/<id>.png", "id": "<id>", "model": "gpt-image-2.5-flare",
-  "modelLabel": "OpenAI GPT Image 2.5 Flare", "provider": "openai",
+  "url": "https://…/img/<id>.png", "id": "<id>", "model": "gpt-image-2.6-flare",
+  "modelLabel": "OpenAI GPT Image 2.6 Flare", "provider": "openai",
   "width": 1024, "height": 1024, "mimeType": "image/png", "bytes": 123456,
 
   "count": 3,
@@ -171,7 +171,7 @@ A dialogue is sent as one Interactions `text` item per turn with a `speech_metad
 | `timestamps` | `transcribe_audio` | boolean | `true` | Gemini only; `[MM:SS]` per paragraph |
 | `language` | `transcribe_audio` | string, ≤ 50 characters | — | Gemini only; a hint |
 | `instructions` | `transcribe_audio` | string, ≤ 4,000 characters | — | Gemini only; appended to the transcription prompt and given priority |
-| `model` | both | `gemini-4-hydrogen`, `gemini-4-argon`, `gpt-transcribe` (transcribe only) | first available | Only models whose key is set are listed |
+| `model` | both | `gemini-4-hydrogen`, `gemini-4-carbon`, `gpt-transcribe` (transcribe only) | first available | Only models whose key is set are listed |
 
 Gemini: YouTube links go in as `{ type: "video", uri }`. Files are uploaded to the Files API (resumable, streamed
 from R2 or the remote host), polled until `ACTIVE` (every `MEDIA_POLL_MS`, up to `MEDIA_PROCESS_TIMEOUT_MS`),
@@ -212,7 +212,7 @@ Vars (`wrangler.jsonc` → `vars`):
 
 | Var | Default | Range |
 |---|---|---|
-| `DEFAULT_MODEL` | `gpt-image-2.5-flare` | any available model id |
+| `DEFAULT_MODEL` | `gpt-image-2.6-flare` | any available model id |
 | `DEFAULT_QUALITY` | `auto` | quality enum; invalid → `medium` |
 | `DAILY_LIMIT` | `100` | 0 (off) – 1,000,000 images, audio clips, transcriptions and analyses per UTC day |
 | `RETENTION_DAYS` | `14` | 0 (keep) – 3650 |

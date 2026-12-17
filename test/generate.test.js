@@ -12,7 +12,7 @@ describe("generate_image: single", () => {
     expect(r.isError).toBeUndefined();
     const sc = r.structuredContent;
     expect(sc.url).toBe(`${ORIGIN}/img/${sc.id}.png`);
-    expect(sc).toMatchObject({ count: 1, model: "gpt-image-2.5-flare", width: 2, height: 3, mimeType: "image/png", sources: [] });
+    expect(sc).toMatchObject({ count: 1, model: "gpt-image-2.6-flare", width: 2, height: 3, mimeType: "image/png", sources: [] });
     expect(sc.images[0].preview).toBe(true);
     expect(sc.images[0].prompt).toBeUndefined();
     expect(r.content[0].type).toBe("text");
@@ -22,7 +22,7 @@ describe("generate_image: single", () => {
 
     // Stored with metadata and served back.
     const obj = await env.IMAGES.get(`img/${sc.id}.png`);
-    expect(obj.customMetadata).toMatchObject({ tool: "generate_image", model: "gpt-image-2.5-flare", prompt: "a lighthouse at dusk" });
+    expect(obj.customMetadata).toMatchObject({ tool: "generate_image", model: "gpt-image-2.6-flare", prompt: "a lighthouse at dusk" });
     const served = await run(new Request(sc.url));
     expect(served.status).toBe(200);
     expect(served.headers.get("content-type")).toBe("image/png");
@@ -33,14 +33,29 @@ describe("generate_image: single", () => {
   });
 
   it("uses the Gemini API for Nano Banana models and passes on the model note", async () => {
-    const r = await call("generate_image", { prompt: "sunset", model: "gemini-nano-banana-2.1" });
+    const r = await call("generate_image", { prompt: "sunset", model: "gemini-nano-banana-3" });
     expect(r.isError).toBeUndefined();
     expect((await providerCalls()).gemini).toBe(1);
     expect(textOf(r)).toContain("Model note: Here is your image.");
   });
 
+  it("sends background to Nano Banana 3 and refuses transparency on other Google models", async () => {
+    const geminiLog = async () => (await fetch("https://mock.test/__gemini")).json();
+    let r = await call("generate_image", { prompt: "logo", model: "gemini-nano-banana-3", background: "transparent" });
+    expect(r.isError).toBeUndefined();
+    expect((await geminiLog()).image.generationConfig.imageConfig).toMatchObject({ background: "transparent", imageSize: "1K" });
+
+    r = await call("generate_image", { prompt: "logo", model: "gemini-3.1-flash-image", background: "transparent" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("can't make transparent backgrounds");
+
+    r = await call("generate_image", { prompt: "logo", model: "gemini-3.1-flash-image", background: "opaque" });
+    expect(r.isError).toBeUndefined();
+    expect((await geminiLog()).image.generationConfig.imageConfig.background).toBeUndefined();
+  });
+
   it("reports a blocked Gemini response as a tool error", async () => {
-    const r = await call("generate_image", { prompt: "blocked", model: "gemini-nano-banana-2.1" });
+    const r = await call("generate_image", { prompt: "blocked", model: "gemini-nano-banana-3" });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain("reason: SAFETY");
   });
@@ -97,7 +112,7 @@ describe("generate_image: count and prompts", () => {
   });
 
   it("count=2 on Gemini runs two parallel requests", async () => {
-    const r = await call("generate_image", { prompt: "x", model: "gemini-nano-banana-2.1", count: 2 });
+    const r = await call("generate_image", { prompt: "x", model: "gemini-nano-banana-3", count: 2 });
     expect((await providerCalls()).gemini).toBe(2);
     expect(r.structuredContent.count).toBe(2);
   });
@@ -126,7 +141,7 @@ describe("generate_image: count and prompts", () => {
     expect(r.structuredContent.count).toBe(1);
     expect(textOf(r)).toContain("1 of 2 images failed: OpenAI returned an error (400): simulated openai failure");
 
-    r = await call("generate_image", { prompt: "x", model: "gemini-nano-banana-2.1", prompts: undefined, count: 1 });
+    r = await call("generate_image", { prompt: "x", model: "gemini-nano-banana-3", prompts: undefined, count: 1 });
     expect(r.isError).toBeUndefined();
 
     r = await call("generate_image", { prompts: ["fail-me", "fail-me again"] });

@@ -1,7 +1,7 @@
 /**
  * imagegen-mcp — a remote MCP server on Cloudflare Workers that lets Claude
  * (web, mobile, desktop, Claude Code) generate and edit images with
- * OpenAI GPT Image 2.5 and Google Nano Banana.
+ * OpenAI GPT Image 2.6 and Google Nano Banana.
  *
  * Endpoints
  *   POST /mcp/<MCP_TOKEN>   MCP endpoint (token in the URL), or
@@ -33,25 +33,26 @@ const UI_EXTENSION = "io.modelcontextprotocol/ui";
 // Models the tools offer. A model only shows up if its provider's API key is set.
 // To add another model from the same providers, add a line here.
 const MODELS = {
-  "gpt-image-2.5-flare": {
+  "gpt-image-2.6-flare": {
     provider: "openai",
-    label: "OpenAI GPT Image 2.5 Flare",
+    label: "OpenAI GPT Image 2.6 Flare",
     note: "fast, high quality, excellent text rendering; good default",
   },
-  "gpt-image-2.5-sunburst": {
+  "gpt-image-2.6-sunburst": {
     provider: "openai",
-    label: "OpenAI GPT Image 2.5 Sunburst",
+    label: "OpenAI GPT Image 2.6 Sunburst",
     note: "slower; best fidelity and the most precise edits",
   },
-  "gemini-nano-banana-2.1": {
+  "gemini-nano-banana-3": {
     provider: "google",
-    label: "Google Nano Banana 2.1",
-    note: "strong at editing and at combining several reference images",
+    label: "Google Nano Banana 3",
+    note: "strong at editing and at combining several reference images; can make transparent backgrounds",
+    background: true, // takes imageConfig.background; other Google models ignore it
   },
   "gemini-3.1-flash-image": {
     provider: "google",
     label: "Google Nano Banana 2",
-    note: "cheaper, faster Google model",
+    note: "older Google model; costs more per image than Nano Banana 3",
   },
 };
 
@@ -95,10 +96,10 @@ const MEDIA_MODELS = {
     label: "Gemini 4 Hydrogen",
     note: "fast and cheap; speaker labels, timestamps, translation, video; good default",
   },
-  "gemini-4-argon": {
+  "gemini-4-carbon": {
     provider: "google",
-    label: "Gemini 4 Argon",
-    note: "slower and pricier; better at long or difficult recordings and detailed video questions",
+    label: "Gemini 4 Carbon",
+    note: "slower, about 2.7x the price, no free tier; better at long or difficult recordings and detailed video questions",
   },
   "gpt-transcribe": {
     provider: "openai",
@@ -452,7 +453,7 @@ function defaultQuality(env) {
 
 /** Models to recommend for faithful edits, limited to the ones whose provider key is set. */
 function bestEditModels(models) {
-  const picks = ["gemini-nano-banana-2.1", "gpt-image-2.5-sunburst"].filter((m) => models.includes(m));
+  const picks = ["gemini-nano-banana-3", "gpt-image-2.6-sunburst"].filter((m) => models.includes(m));
   return (picks.length ? picks : models.slice(0, 1)).join(" or ");
 }
 
@@ -487,7 +488,7 @@ function toolDefinitions(env, ui) {
     background: {
       type: "string",
       enum: BACKGROUNDS,
-      description: "OpenAI models only. 'transparent' needs png or webp and is not supported by every model.",
+      description: "OpenAI models and gemini-nano-banana-3. 'transparent' needs png or webp on OpenAI and is not supported by every model.",
     },
     count: {
       type: "integer",
@@ -847,6 +848,12 @@ function normalizeArgs(tool, args, env) {
     total: prompts.length,
     images: [],
   };
+  if (opts.background && opts.provider === "google" && !MODELS[model].background) {
+    if (opts.background === "transparent") {
+      throw new ToolError(`${MODELS[model].label} can't make transparent backgrounds; use gemini-nano-banana-3 or an OpenAI model.`);
+    }
+    opts.background = undefined;
+  }
   if (opts.background === "transparent" && opts.format === "jpeg") opts.format = "png";
   if (args.count !== undefined) {
     const n = Number(args.count);
@@ -1686,6 +1693,7 @@ async function geminiOne(env, opts, inputs) {
   parts.push({ text: opts.prompt });
   const imageConfig = { imageSize: opts.resolution };
   if (opts.aspectRatio) imageConfig.aspectRatio = opts.aspectRatio;
+  if (opts.background) imageConfig.background = opts.background;
 
   const res = await fetch(`${base}/v1beta/models/${encodeURIComponent(opts.model)}:generateContent`, {
     method: "POST",
@@ -2260,7 +2268,7 @@ function statusPage(env, url) {
     "",
     "Setup check",
     `  ${mark(!problem)} MCP_TOKEN       ${problem ? problem : "set"}`,
-    `  ${mark(!!env.OPENAI_API_KEY)} OPENAI_API_KEY  ${env.OPENAI_API_KEY ? "set (GPT Image 2.5 models and GPT Transcribe available)" : "not set (OpenAI models disabled)"}`,
+    `  ${mark(!!env.OPENAI_API_KEY)} OPENAI_API_KEY  ${env.OPENAI_API_KEY ? "set (GPT Image 2.6 models and GPT Transcribe available)" : "not set (OpenAI models disabled)"}`,
     `  ${mark(!!env.GEMINI_API_KEY)} GEMINI_API_KEY  ${env.GEMINI_API_KEY ? "set (Nano Banana, text to speech, transcription and video/audio analysis available)" : "not set (Google models, text to speech and video/audio analysis disabled)"}`,
     `  ${mark(!!env.IMAGES)} R2 bucket       ${env.IMAGES ? "connected" : "missing IMAGES binding"}`,
     `  ${mark(true)} Retention       ${clampInt(env.RETENTION_DAYS, 0, 3650, 0) ? `images are deleted after ${clampInt(env.RETENTION_DAYS, 0, 3650, 0)} days` : "off (images are kept)"}`,
