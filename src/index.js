@@ -1812,12 +1812,15 @@ async function openAiImage(env, opts, inputs, sizeHint) {
   const fields = { model: opts.model, prompt: opts.prompt, size, quality: opts.quality, output_format: opts.format, n: opts.count };
   if (opts.format === "jpeg" || opts.format === "webp") fields.output_compression = 90; // not allowed with svg
   if (opts.background && opts.background !== "auto") fields.background = opts.background;
+  // Projects with SVG model selection must name the model that writes the SVG; others must leave it out.
+  const svgModel = opts.format === "svg" ? String(env.OPENAI_SVG_MODEL || "").trim() : "";
 
   let res;
   const signal = AbortSignal.timeout(clampInt(env.PROVIDER_TIMEOUT_MS, 10000, 600000, 300000));
   if (inputs.length) {
     const form = new FormData();
     for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+    if (svgModel) form.append("svg[model]", svgModel);
     inputs.forEach((img, i) => {
       form.append("image[]", new Blob([img.bytes], { type: img.mimeType }), `input-${i + 1}.${extFor(img.mimeType)}`);
     });
@@ -1831,14 +1834,23 @@ async function openAiImage(env, opts, inputs, sizeHint) {
     res = await fetch(`${base}/v1/images/generations`, {
       method: "POST",
       headers: { authorization: `Bearer ${env.OPENAI_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify(fields),
+      body: JSON.stringify(svgModel ? { ...fields, svg: { model: svgModel } } : fields),
       signal,
     });
   }
   const json = await readJson(res);
   if (!res.ok) {
-    const detail = json?.error?.message || json?._raw || res.statusText;
-    throw new ToolError(`OpenAI returned an error (${res.status}): ${String(detail).slice(0, 600)}`);
+    const detail = String(json?.error?.message || json?._raw || res.statusText);
+    if (opts.format === "svg" && /svg\.model|svg\[model\]/i.test(detail)) {
+      throw new ToolError(
+        `OpenAI: ${detail.slice(0, 300)} ` +
+          (svgModel
+            ? `(OPENAI_SVG_MODEL is '${svgModel}'; fix or remove it on the server.) `
+            : "This OpenAI project needs OPENAI_SVG_MODEL set on the server to make SVGs. ") +
+          "For now, use gemini-nano-banana-3 for SVG if it is available.",
+      );
+    }
+    throw new ToolError(`OpenAI returned an error (${res.status}): ${detail.slice(0, 600)}`);
   }
   const items = (json?.data || []).filter((d) => d?.b64_json);
   if (!items.length) throw new ToolError("OpenAI returned no image data.");

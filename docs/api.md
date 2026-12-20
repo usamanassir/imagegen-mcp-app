@@ -238,6 +238,7 @@ Vars (`wrangler.jsonc` → `vars`):
 | `MEDIA_POLL_MS` | `2000` | 0 – 60,000 ms between checks while Google processes an uploaded video |
 | `MEDIA_PROCESS_TIMEOUT_MS` | `300000` | 1,000 – 900,000 ms to wait for that processing |
 | `ALLOWED_ORIGINS` | — | comma-separated origins, or `*` |
+| `OPENAI_SVG_MODEL` | `gpt-6-luna` | sent as `svg.model` (`svg[model]` for edits) with OpenAI SVG requests; needed only by projects with SVG model selection enabled, which reject requests without it, while other projects must leave it out |
 | `OPENAI_BASE_URL`, `GEMINI_BASE_URL` | provider defaults | for proxies and tests |
 
 Binding: `IMAGES` (R2 bucket). Cron: `triggers.crons` (default `23 3 * * *`).

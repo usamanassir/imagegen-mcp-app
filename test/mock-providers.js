@@ -14,7 +14,7 @@
 // returns "Hello from OpenAI." and GET https://mock.test/__openai_audio the last transcription request.
 //
 // Images: output_format "svg" makes OpenAI return an SVG; GET https://mock.test/__openai_image returns the last
-// image request's fields. Gemini's imageConfig.task UPSCALE returns one PNG per input image; SVG_LAYERING returns
+// image request's fields; a prompt with "needs-svg-model" fails without svg.model. Gemini's imageConfig.task UPSCALE returns one PNG per input image; SVG_LAYERING returns
 // an SVG blob plus a PNG preview (a prompt with "svg-as-text" sends the SVG as text, "no-svg" sends only a PNG).
 
 const PNG_B64 =
@@ -93,11 +93,15 @@ export default {
       if (url.pathname === "/v1/images/generations") fields = JSON.parse(body);
       else {
         fields = {};
-        for (const m of body.matchAll(/name="([a-z_]+)"\r\n\r\n([^\r]*)/g)) fields[m[1]] = m[2];
+        for (const m of body.matchAll(/name="([a-z_[\]]+)"\r\n\r\n([^\r]*)/g)) fields[m[1]] = m[2];
       }
       lastOpenAiImage = fields;
       const n = Number(fields.n || 1);
       const svg = fields.output_format === "svg";
+      // Like a project with SVG model selection enabled.
+      if (svg && body.includes("needs-svg-model") && !fields.svg?.model && !fields["svg[model]"]) {
+        return json(400, { error: { message: "SVG generation requires 'svg.model'." } });
+      }
       return json(200, {
         data: Array.from({ length: n }, () => ({ b64_json: svg ? SVG_B64 : PNG_B64 })),
         output_format: svg ? "svg" : "png",

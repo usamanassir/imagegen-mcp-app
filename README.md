@@ -256,6 +256,7 @@ Change these in `wrangler.jsonc` → `vars`, then run `npm run deploy`:
 | `PREVIEW_MAX_BYTES` | `1500000` | Total size of the image copies sent to Claude per call; bigger results are sent as links only |
 | `PREVIEW_TO_CLAUDE` | `true` | `false` means Claude never gets a copy of the image, which saves tokens |
 | `ALLOWED_ORIGINS` | — | Extra browser origins allowed to call `/mcp` (claude.ai and localhost are always allowed) |
+| `OPENAI_SVG_MODEL` | `gpt-6-luna` | The OpenAI model that writes SVGs, sent as `svg.model`. Others: `gpt-6.1-terra` (balanced), `gpt-6.2-sol` / `gpt-6.1-sol` (intricate geometry, slower), `gpt-6.3-astra` (complex layouts). Set it to `""` if OpenAI says svg.model isn't allowed |
 
 ## Costs and limits
 

@@ -20,6 +20,10 @@
     "DEFAULT_MODEL": "gpt-image-2.6-flare",
     "DEFAULT_QUALITY": "auto",
     "DAILY_LIMIT": "100",
+    // OpenAI model that writes SVGs (sent as svg.model). Projects with SVG model selection need it: gpt-6-luna (cheap,
+    // simple shapes), gpt-6.1-terra (balanced), gpt-6.2-sol / gpt-6.1-sol (intricate geometry, slower), gpt-6.3-astra
+    // (complex layouts). Set it to "" if your project rejects svg.model.
+    "OPENAI_SVG_MODEL": "gpt-6-luna",
     // Images, audio and uploaded files older than this many days are deleted by the daily cron below. "0" keeps them forever.
     "RETENTION_DAYS": "14"
   },

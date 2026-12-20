@@ -127,6 +127,26 @@ describe("SVG output", () => {
     expect(textOf(r)).not.toContain("Some images are large");
   });
 
+  it("OpenAI: sends OPENAI_SVG_MODEL as svg.model, and explains the error when it is missing", async () => {
+    let r = await call("generate_image", { prompt: "needs-svg-model fox", format: "svg" }, { env: { OPENAI_SVG_MODEL: "" } });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain("needs OPENAI_SVG_MODEL set on the server");
+    expect(textOf(r)).toContain("use gemini-nano-banana-3 for SVG");
+
+    const svgEnv = { env: { OPENAI_SVG_MODEL: "svg-author-test" } };
+    r = await call("generate_image", { prompt: "needs-svg-model fox", format: "svg" }, svgEnv);
+    expect(r.isError).toBeUndefined();
+    expect((await openAiImage()).svg).toEqual({ model: "svg-author-test" });
+
+    await seed(ID);
+    r = await call("edit_image", { images: [ID], prompt: "needs-svg-model as svg", format: "svg" }, svgEnv);
+    expect(r.isError).toBeUndefined();
+    expect((await openAiImage())["svg[model]"]).toBe("svg-author-test");
+
+    await call("generate_image", { prompt: "png please" }, svgEnv);
+    expect((await openAiImage()).svg).toBeUndefined();
+  });
+
   it("needs count 1, appears in list_images, and can't be edited", async () => {
     let r = await call("generate_image", { prompt: "x", format: "svg", count: 2 });
     expect(textOf(r)).toContain("count must be 1");
